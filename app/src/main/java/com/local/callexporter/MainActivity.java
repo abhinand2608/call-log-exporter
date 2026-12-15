@@ -1,6 +1,7 @@
 package com.local.callexporter;
 
 import android.Manifest;
+import android.app.DatePickerDialog;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
@@ -13,9 +14,14 @@ import android.os.Environment;
 import android.provider.CallLog;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.text.InputType;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
@@ -27,14 +33,29 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
 public class MainActivity extends AppCompatActivity {
     private static final int PERM_CODE = 101;
+
+    private Button startDateBtn, endDateBtn, exportBtn, shareBtn;
+    private EditText contactFilterInput;
+    private Spinner formatSpinner, scopeSpinner;
+    private CheckBox includeSummaryCheck;
     private TextView statusText;
-    private Button exportBtn;
+
+    private long startMillis = 0L;
+    private long endMillis = 0L;
+    private Uri lastExportedUri = null;
+    private String lastSummaryText = "";
+
+    private static class CallRecord {
+        String name, number, direction, mediaMode, dateOnly, timeOnly, durationFormatted, appSource, accountId;
+        long durationSec;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -43,31 +64,144 @@ public class MainActivity extends AppCompatActivity {
         ScrollView scroll = new ScrollView(this);
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(48, 56, 48, 48);
+        layout.setPadding(44, 48, 44, 48);
 
+        // 1. Date Range Controls
+        TextView rangeLabel = makeLabel("1. Date Range Filter (Optional):");
+        LinearLayout dateRow = new LinearLayout(this);
+        dateRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        startDateBtn = new Button(this);
+        startDateBtn.setText("From: All Time");
+        startDateBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        endDateBtn = new Button(this);
+        endDateBtn.setText("To: Today");
+        endDateBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button clearDatesBtn = new Button(this);
+        clearDatesBtn.setText("Reset");
+
+        dateRow.addView(startDateBtn);
+        dateRow.addView(endDateBtn);
+        dateRow.addView(clearDatesBtn);
+
+        // 2. Contact / Number Filter
+        TextView contactLabel = makeLabel("2. Filter by Contact Name or Number (Optional):");
+        contactFilterInput = new EditText(this);
+        contactFilterInput.setHint("Leave blank for all contacts");
+        contactFilterInput.setInputType(InputType.TYPE_CLASS_TEXT);
+
+        // 3. Scope Selector (Meet/Duo Only vs All Calls)
+        TextView scopeLabel = makeLabel("3. Call Scope:");
+        scopeSpinner = new Spinner(this);
+        scopeSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"Google Meet / Duo Calls Only", "All Device Call Logs (Cellular + Meet/Duo)"}));
+
+        // 4. File Format Selector
+        TextView formatLabel = makeLabel("4. Export File Format:");
+        formatSpinner = new Spinner(this);
+        formatSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{
+                        "Excel Workbook (.xls - Summary + Logs Tabs)",
+                        "CSV Spreadsheet (.csv)",
+                        "JSON Data (.json)",
+                        "Readable Summary Report (.txt)"
+                }));
+
+        includeSummaryCheck = new CheckBox(this);
+        includeSummaryCheck.setText("Include Overall Call Summary block in export");
+        includeSummaryCheck.setChecked(true);
+
+        // 5. Action Buttons
         exportBtn = new Button(this);
-        exportBtn.setText("Export Call History (All + Meet/Duo CSV)");
+        exportBtn.setText("Generate & Save Export to Downloads");
+
+        shareBtn = new Button(this);
+        shareBtn.setText("Share Last Export (WhatsApp / Drive / Email)");
+        shareBtn.setEnabled(false);
 
         Button settingsBtn = new Button(this);
-        settingsBtn.setText("Open App Info (To Allow Restricted Settings)");
+        settingsBtn.setText("Open App Info (Enable Restricted Settings)");
 
         statusText = new TextView(this);
-        statusText.setPadding(0, 36, 0, 0);
-        statusText.setTextSize(15f);
-        statusText.setText("Step 1: On Android 13+, tap 'Open App Info' -> tap 3 dots (top right) -> 'Allow restricted settings'.\n\nStep 2: Tap 'Export Call History' above.");
+        statusText.setPadding(0, 32, 0, 0);
+        statusText.setTextSize(14.5f);
+        statusText.setText("Configure your filters above and tap 'Generate & Save Export'.");
 
+        layout.addView(rangeLabel);
+        layout.addView(dateRow);
+        layout.addView(contactLabel);
+        layout.addView(contactFilterInput);
+        layout.addView(scopeLabel);
+        layout.addView(scopeSpinner);
+        layout.addView(formatLabel);
+        layout.addView(formatSpinner);
+        layout.addView(includeSummaryCheck);
         layout.addView(exportBtn);
+        layout.addView(shareBtn);
         layout.addView(settingsBtn);
         layout.addView(statusText);
+
         scroll.addView(layout);
         setContentView(scroll);
 
+        // Listeners
+        startDateBtn.setOnClickListener(v -> pickDate(true));
+        endDateBtn.setOnClickListener(v -> pickDate(false));
+        clearDatesBtn.setOnClickListener(v -> {
+            startMillis = 0L;
+            endMillis = 0L;
+            startDateBtn.setText("From: All Time");
+            endDateBtn.setText("To: Today");
+        });
+
         exportBtn.setOnClickListener(v -> checkPermissionAndExport());
+
+        shareBtn.setOnClickListener(v -> {
+            Intent shareIntent = new Intent(Intent.ACTION_SEND);
+            if (lastExportedUri != null) {
+                shareIntent.setType("*/*");
+                shareIntent.putExtra(Intent.EXTRA_STREAM, lastExportedUri);
+                shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } else {
+                shareIntent.setType("text/plain");
+            }
+            shareIntent.putExtra(Intent.EXTRA_TEXT, lastSummaryText);
+            startActivity(Intent.createChooser(shareIntent, "Share Call History Export"));
+        });
+
         settingsBtn.setOnClickListener(v -> {
             Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
             intent.setData(Uri.fromParts("package", getPackageName(), null));
             startActivity(intent);
         });
+    }
+
+    private TextView makeLabel(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setPadding(0, 20, 0, 6);
+        tv.setTextSize(14f);
+        return tv;
+    }
+
+    private void pickDate(boolean isStart) {
+        Calendar cal = Calendar.getInstance();
+        new DatePickerDialog(this, (view, year, month, dayOfMonth) -> {
+            Calendar chosen = Calendar.getInstance();
+            if (isStart) {
+                chosen.set(year, month, dayOfMonth, 0, 0, 0);
+                chosen.set(Calendar.MILLISECOND, 0);
+                startMillis = chosen.getTimeInMillis();
+                startDateBtn.setText(String.format(Locale.US, "From: %04d-%02d-%02d", year, month + 1, dayOfMonth));
+            } else {
+                chosen.set(year, month, dayOfMonth, 23, 59, 59);
+                chosen.set(Calendar.MILLISECOND, 999);
+                endMillis = chosen.getTimeInMillis();
+                endDateBtn.setText(String.format(Locale.US, "To: %04d-%02d-%02d", year, month + 1, dayOfMonth));
+            }
+        }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show();
     }
 
     private void checkPermissionAndExport() {
@@ -96,25 +230,28 @@ public class MainActivity extends AppCompatActivity {
         if (requestCode == PERM_CODE && ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {
             runExportInBackground();
         } else {
-            statusText.setText("Call Log permission was blocked.\n\nTap 'Open App Info' above -> tap the 3-dot menu in the top-right corner -> select 'Allow restricted settings', then try exporting again.");
+            statusText.setText("Permission denied. Tap 'Open App Info' -> 3 dots (top right) -> 'Allow restricted settings', then retry.");
         }
     }
 
     private void runExportInBackground() {
         exportBtn.setEnabled(false);
-        statusText.setText("Reading call log database in background...");
-        new Thread(this::exportLogs).start();
+        statusText.setText("Querying call database and building summary...");
+        final boolean meetOnly = scopeSpinner.getSelectedItemPosition() == 0;
+        final int formatIdx = formatSpinner.getSelectedItemPosition();
+        final boolean addSummary = includeSummaryCheck.isChecked();
+        final String contactQuery = contactFilterInput.getText().toString().trim().toLowerCase(Locale.US);
+
+        new Thread(() -> processExport(meetOnly, formatIdx, addSummary, contactQuery)).start();
     }
 
-    private void exportLogs() {
-        StringBuilder allCsv = new StringBuilder("Name,Number,Type,Date_Time,Duration_Sec,App_Component,Account_ID,Number_Label,Features\n");
-        StringBuilder meetCsv = new StringBuilder("Name,Number,Type,Date_Time,Duration_Sec,App_Component,Account_ID,Number_Label,Features\n");
+    private void processExport(boolean meetOnly, int formatIdx, boolean addSummary, String contactQuery) {
+        List<CallRecord> records = new ArrayList<>();
+        SimpleDateFormat dateFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.getDefault());
+        SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
 
-        int totalCount = 0;
-        int meetCount = 0;
-        String oldestDate = "N/A";
-        String newestDate = "N/A";
-        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
+        int incomingCount = 0, outgoingCount = 0, missedCount = 0, videoCount = 0, audioCount = 0;
+        long totalDurationSec = 0L;
 
         String[] projection = {
                 CallLog.Calls.CACHED_NAME,
@@ -128,62 +265,117 @@ public class MainActivity extends AppCompatActivity {
                 CallLog.Calls.FEATURES
         };
 
+        StringBuilder selection = new StringBuilder("1=1");
+        List<String> args = new ArrayList<>();
+        if (startMillis > 0L) {
+            selection.append(" AND ").append(CallLog.Calls.DATE).append(" >= ?");
+            args.add(String.valueOf(startMillis));
+        }
+        if (endMillis > 0L) {
+            selection.append(" AND ").append(CallLog.Calls.DATE).append(" <= ?");
+            args.add(String.valueOf(endMillis));
+        }
+
         try (Cursor cursor = getContentResolver().query(
                 CallLog.Calls.CONTENT_URI,
                 projection,
-                null,
-                null,
+                selection.toString(),
+                args.toArray(new String[0]),
                 CallLog.Calls.DATE + " DESC"
         )) {
             if (cursor != null) {
                 while (cursor.moveToNext()) {
                     String name = clean(cursor.getString(0));
                     String number = clean(cursor.getString(1));
-                    String type = mapType(cursor.getInt(2));
-                    long dateMillis = cursor.getLong(3);
-                    String dateStr = sdf.format(new Date(dateMillis));
-                    String duration = String.valueOf(cursor.getLong(4));
+                    int rawType = cursor.getInt(2);
+                    long dateMs = cursor.getLong(3);
+                    long durSec = cursor.getLong(4);
                     String component = clean(cursor.getString(5));
                     String accountId = clean(cursor.getString(6));
                     String label = clean(cursor.getString(7));
                     int features = cursor.getInt(8);
 
-                    if (totalCount == 0) newestDate = dateStr;
-                    oldestDate = dateStr;
+                    String combined = (name + " " + number + " " + component + " " + accountId + " " + label).toLowerCase(Locale.US);
+                    boolean isVideo = (features & CallLog.Calls.FEATURES_VIDEO) != 0 || combined.contains("video");
+                    boolean isMeetOrDuo = combined.contains("duo") || combined.contains("meet") || combined.contains("tachyon") || (isVideo && !component.isEmpty());
 
-                    String row = String.format(Locale.US, "\"%s\",\"%s\",\"%s\",\"%s\",%s,\"%s\",\"%s\",\"%s\",%d\n",
-                            name, number, type, dateStr, duration, component, accountId, label, features);
-                    allCsv.append(row);
-                    totalCount++;
-
-                    String check = (name + " " + number + " " + component + " " + accountId + " " + label).toLowerCase(Locale.US);
-                    boolean isVideoFeature = (features & CallLog.Calls.FEATURES_VIDEO) != 0;
-                    if (check.contains("duo") || check.contains("meet") || check.contains("tachyon") || (isVideoFeature && !component.isEmpty())) {
-                        meetCsv.append(row);
-                        meetCount++;
+                    if (meetOnly && !isMeetOrDuo) continue;
+                    if (!contactQuery.isEmpty() && !name.toLowerCase(Locale.US).contains(contactQuery) && !number.toLowerCase(Locale.US).contains(contactQuery)) {
+                        continue;
                     }
+
+                    CallRecord rec = new CallRecord();
+                    rec.name = name.isEmpty() ? "Unknown" : name;
+                    rec.number = number;
+                    rec.direction = mapType(rawType);
+                    rec.mediaMode = isVideo ? "Video" : "Audio";
+                    Date d = new Date(dateMs);
+                    rec.dateOnly = dateFmt.format(d);
+                    rec.timeOnly = timeFmt.format(d);
+                    rec.durationSec = durSec;
+                    rec.durationFormatted = formatDuration(durSec);
+                    rec.appSource = isMeetOrDuo ? "Google Meet / Duo" : (component.isEmpty() ? "Phone / Cellular" : component);
+                    rec.accountId = accountId;
+
+                    records.add(rec);
+
+                    if (rawType == CallLog.Calls.INCOMING_TYPE) incomingCount++;
+                    else if (rawType == CallLog.Calls.OUTGOING_TYPE) outgoingCount++;
+                    else if (rawType == CallLog.Calls.MISSED_TYPE || rawType == CallLog.Calls.REJECTED_TYPE) missedCount++;
+
+                    if (isVideo) videoCount++;
+                    else audioCount++;
+
+                    totalDurationSec += durSec;
                 }
             }
 
+            String rangeText = (records.isEmpty()) ? "No matching records" :
+                    records.get(records.size() - 1).dateOnly + " to " + records.get(0).dateOnly;
+
+            String summaryBlock =
+                    "=== OVERALL CALL HISTORY SUMMARY ===\n" +
+                    "Scope: " + (meetOnly ? "Google Meet / Duo Only" : "All Device Calls") + "\n" +
+                    "Date Range Covered: " + rangeText + "\n" +
+                    "Total Calls: " + records.size() + "\n" +
+                    "Video Calls: " + videoCount + " | Audio Calls: " + audioCount + "\n" +
+                    "Incoming: " + incomingCount + " | Outgoing: " + outgoingCount + " | Missed/Rejected: " + missedCount + "\n" +
+                    "Total Talk Duration: " + formatDuration(totalDurationSec) + " (" + totalDurationSec + " sec)\n";
+
             String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-            String allFileName = "All_Call_History_" + stamp + ".csv";
-            String meetFileName = "Meet_Duo_History_" + stamp + ".csv";
+            String prefix = meetOnly ? "Meet_Duo_Calls_" : "All_Calls_";
+            String fileName, mimeType, payload;
 
-            saveToDownloads(allFileName, allCsv.toString());
-            saveToDownloads(meetFileName, meetCsv.toString());
+            if (formatIdx == 0) {
+                fileName = prefix + stamp + ".xls";
+                mimeType = "application/vnd.ms-excel";
+                payload = buildExcelXml(records, summaryBlock, addSummary, records.size(), videoCount, audioCount, incomingCount, outgoingCount, missedCount, totalDurationSec, rangeText);
+            } else if (formatIdx == 1) {
+                fileName = prefix + stamp + ".csv";
+                mimeType = "text/csv";
+                payload = buildCsv(records, summaryBlock, addSummary);
+            } else if (formatIdx == 2) {
+                fileName = prefix + stamp + ".json";
+                mimeType = "application/json";
+                payload = buildJson(records, records.size(), videoCount, audioCount, incomingCount, outgoingCount, missedCount, totalDurationSec, rangeText);
+            } else {
+                fileName = prefix + stamp + ".txt";
+                mimeType = "text/plain";
+                payload = buildTextReport(records, summaryBlock);
+            }
 
-            final String summary = "Export Complete!\n\n" +
-                    "• Total calls saved: " + totalCount + "\n" +
-                    "• Meet / Duo calls matched: " + meetCount + "\n" +
-                    "• Date range: " + oldestDate + " to " + newestDate + "\n\n" +
-                    "Saved in Downloads folder:\n1. " + meetFileName + "\n2. " + allFileName;
+            Uri savedUri = saveToDownloads(fileName, mimeType, payload);
+            lastExportedUri = savedUri;
+            lastSummaryText = summaryBlock;
 
+            final String uiReport = summaryBlock + "\nSaved to Downloads:\n" + fileName;
             runOnUiThread(() -> {
-                statusText.setText(summary);
+                statusText.setText(uiReport);
                 exportBtn.setEnabled(true);
+                shareBtn.setEnabled(true);
             });
         } catch (Exception e) {
-            final String err = "Export failed: " + e.getMessage();
+            final String err = "Export Error: " + e.getMessage();
             runOnUiThread(() -> {
                 statusText.setText(err);
                 exportBtn.setEnabled(true);
@@ -191,12 +383,105 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void saveToDownloads(String fileName, String content) throws Exception {
+    private String buildCsv(List<CallRecord> records, String summary, boolean addSummary) {
+        StringBuilder sb = new StringBuilder();
+        if (addSummary) {
+            for (String line : summary.split("\n")) {
+                sb.append("# ").append(line).append("\n");
+            }
+            sb.append("\n");
+        }
+        sb.append("Name,Number,Call_Mode,Direction,Date,Time,Duration_HHMMSS,Duration_Seconds,App_Source,Account_ID\n");
+        for (CallRecord r : records) {
+            sb.append(String.format(Locale.US, "\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",%d,\"%s\",\"%s\"\n",
+                    r.name, r.number, r.mediaMode, r.direction, r.dateOnly, r.timeOnly, r.durationFormatted, r.durationSec, r.appSource, r.accountId));
+        }
+        return sb.toString();
+    }
+
+    private String buildExcelXml(List<CallRecord> records, String summary, boolean addSummary,
+                                 int total, int video, int audio, int inc, int out, int miss, long durSec, String range) {
+        StringBuilder xml = new StringBuilder();
+        xml.append("<?xml version=\"1.0\"?>\n<?mso-application progid=\"Excel.Sheet\"?>\n")
+           .append("<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">\n");
+
+        if (addSummary) {
+            xml.append("<Worksheet ss:Name=\"Overall Summary\"><Table>\n")
+               .append(xmlRow("Metric", "Value"))
+               .append(xmlRow("Date Range", range))
+               .append(xmlRow("Total Calls", String.valueOf(total)))
+               .append(xmlRow("Video Calls", String.valueOf(video)))
+               .append(xmlRow("Audio Calls", String.valueOf(audio)))
+               .append(xmlRow("Incoming Calls", String.valueOf(inc)))
+               .append(xmlRow("Outgoing Calls", String.valueOf(out)))
+               .append(xmlRow("Missed / Rejected", String.valueOf(miss)))
+               .append(xmlRow("Total Talk Duration", formatDuration(durSec) + " (" + durSec + " sec)"))
+               .append("</Table></Worksheet>\n");
+        }
+
+        xml.append("<Worksheet ss:Name=\"Call Logs\"><Table>\n")
+           .append(xmlRow("Name", "Number", "Video / Audio", "Direction", "Date", "Time", "Duration (HH:MM:SS)", "Duration (Sec)", "App Source", "Account ID"));
+        for (CallRecord r : records) {
+            xml.append(xmlRow(r.name, r.number, r.mediaMode, r.direction, r.dateOnly, r.timeOnly, r.durationFormatted, String.valueOf(r.durationSec), r.appSource, r.accountId));
+        }
+        xml.append("</Table></Worksheet>\n</Workbook>");
+        return xml.toString();
+    }
+
+    private String xmlRow(String... cells) {
+        StringBuilder row = new StringBuilder("<Row>");
+        for (String c : cells) {
+            String escaped = c == null ? "" : c.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+            row.append("<Cell><Data ss:Type=\"String\">").append(escaped).append("</Data></Cell>");
+        }
+        row.append("</Row>\n");
+        return row.toString();
+    }
+
+    private String buildJson(List<CallRecord> records, int total, int video, int audio, int inc, int out, int miss, long durSec, String range) {
+        StringBuilder sb = new StringBuilder("{\n  \"summary\": {\n");
+        sb.append("    \"date_range\": \"").append(range).append("\",\n");
+        sb.append("    \"total_calls\": ").append(total).append(",\n");
+        sb.append("    \"video_calls\": ").append(video).append(",\n");
+        sb.append("    \"audio_calls\": ").append(audio).append(",\n");
+        sb.append("    \"incoming\": ").append(inc).append(",\n");
+        sb.append("    \"outgoing\": ").append(out).append(",\n");
+        sb.append("    \"missed_rejected\": ").append(miss).append(",\n");
+        sb.append("    \"total_duration_seconds\": ").append(durSec).append(",\n");
+        sb.append("    \"total_duration_formatted\": \"").append(formatDuration(durSec)).append("\"\n  },\n  \"calls\": [\n");
+        for (int i = 0; i < records.size(); i++) {
+            CallRecord r = records.get(i);
+            sb.append("    {")
+              .append("\"name\":\"").append(r.name).append("\",")
+              .append("\"number\":\"").append(r.number).append("\",")
+              .append("\"mode\":\"").append(r.mediaMode).append("\",")
+              .append("\"direction\":\"").append(r.direction).append("\",")
+              .append("\"date\":\"").append(r.dateOnly).append("\",")
+              .append("\"time\":\"").append(r.timeOnly).append("\",")
+              .append("\"duration\":\"").append(r.durationFormatted).append("\",")
+              .append("\"duration_sec\":").append(r.durationSec).append(",")
+              .append("\"source\":\"").append(r.appSource).append("\"}")
+              .append(i < records.size() - 1 ? ",\n" : "\n");
+        }
+        sb.append("  ]\n}");
+        return sb.toString();
+    }
+
+    private String buildTextReport(List<CallRecord> records, String summary) {
+        StringBuilder sb = new StringBuilder(summary).append("\n=== DETAILED CALL LOG ===\n");
+        for (CallRecord r : records) {
+            sb.append(String.format(Locale.US, "%s %s | %-5s | %-8s | %s (%s) | Duration: %s | %s\n",
+                    r.dateOnly, r.timeOnly, r.mediaMode, r.direction, r.name, r.number, r.durationFormatted, r.appSource));
+        }
+        return sb.toString();
+    }
+
+    private Uri saveToDownloads(String fileName, String mimeType, String content) throws Exception {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = getContentResolver();
             ContentValues values = new ContentValues();
             values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
-            values.put(MediaStore.MediaColumns.MIME_TYPE, "text/csv");
+            values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
             values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
             Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
             if (uri != null) {
@@ -204,6 +489,7 @@ public class MainActivity extends AppCompatActivity {
                     if (out != null) out.write(content.getBytes(StandardCharsets.UTF_8));
                 }
             }
+            return uri;
         } else {
             File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
             if (!downloadsDir.exists()) downloadsDir.mkdirs();
@@ -211,7 +497,15 @@ public class MainActivity extends AppCompatActivity {
             try (FileOutputStream out = new FileOutputStream(file)) {
                 out.write(content.getBytes(StandardCharsets.UTF_8));
             }
+            return Uri.fromFile(file);
         }
+    }
+
+    private String formatDuration(long totalSeconds) {
+        long hours = totalSeconds / 3600;
+        long minutes = (totalSeconds % 3600) / 60;
+        long secs = totalSeconds % 60;
+        return String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, secs);
     }
 
     private String clean(String val) {
