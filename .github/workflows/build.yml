@@ -1,5 +1,8 @@
-name: Build Android APK
+name: Build & Release Signed Android APK
 on: [push, workflow_dispatch]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -14,12 +17,22 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
-      - name: Build Debug APK
+      - name: Build & Sign APK
         run: |
           gradle wrapper --gradle-version 8.7
           ./gradlew assembleDebug
-      - name: Upload APK
+          keytool -genkey -v -keystore release.keystore -alias calllog -keyalg RSA -keysize 2048 -validity 10000 -storepass android123 -keypass android123 -dname "CN=Local, OU=Dev, O=Local, L=City, S=State, C=IN"
+          BUILD_TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n 1)
+          $BUILD_TOOLS/zipalign -p -f 4 app/build/outputs/apk/debug/app-debug.apk aligned.apk
+          $BUILD_TOOLS/apksigner sign --ks release.keystore --ks-pass pass:android123 --key-pass pass:android123 --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out CallLogExporter-signed.apk aligned.apk
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CallLogExporter-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: CallLogExporter-Signed-APK
+          path: CallLogExporter-signed.apk
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.1.${{ github.run_number }}
+          name: Release v1.1.${{ github.run_number }}
+          files: CallLogExporter-signed.apk
