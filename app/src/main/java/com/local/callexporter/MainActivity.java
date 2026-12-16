@@ -43,7 +43,7 @@ public class MainActivity extends AppCompatActivity {
 
     private Button startDateBtn, endDateBtn, exportBtn, shareBtn;
     private EditText contactFilterInput;
-    private Spinner formatSpinner, scopeSpinner;
+    private Spinner filterModeSpinner, formatSpinner, scopeSpinner;
     private CheckBox includeSummaryCheck;
     private TextView statusText;
 
@@ -86,11 +86,19 @@ public class MainActivity extends AppCompatActivity {
         dateRow.addView(endDateBtn);
         dateRow.addView(clearDatesBtn);
 
-        // 2. Contact / Number Filter
-        TextView contactLabel = makeLabel("2. Filter by Contact Name or Number (Optional):");
+        // 2. Multi-Number / Contact Filter
+        TextView contactLabel = makeLabel("2. Filter Multiple Numbers or Names (Comma-separated):");
+        filterModeSpinner = new Spinner(this);
+        filterModeSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{
+                        "Include ONLY these numbers / names",
+                        "Exclude (filter out) these numbers / names"
+                }));
+
         contactFilterInput = new EditText(this);
-        contactFilterInput.setHint("Leave blank for all contacts");
-        contactFilterInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        contactFilterInput.setHint("e.g. +919876543210, 9123456789, Rahul (blank = all)");
+        contactFilterInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        contactFilterInput.setMinLines(2);
 
         // 3. Scope Selector (Meet/Duo Only vs All Calls)
         TextView scopeLabel = makeLabel("3. Call Scope:");
@@ -127,11 +135,12 @@ public class MainActivity extends AppCompatActivity {
         statusText = new TextView(this);
         statusText.setPadding(0, 32, 0, 0);
         statusText.setTextSize(14.5f);
-        statusText.setText("Configure your filters above and tap 'Generate & Save Export'.");
+        statusText.setText("Enter comma-separated numbers or names above (or leave blank for all) and tap 'Generate & Save Export'.");
 
         layout.addView(rangeLabel);
         layout.addView(dateRow);
         layout.addView(contactLabel);
+        layout.addView(filterModeSpinner);
         layout.addView(contactFilterInput);
         layout.addView(scopeLabel);
         layout.addView(scopeSpinner);
@@ -238,14 +247,54 @@ public class MainActivity extends AppCompatActivity {
         exportBtn.setEnabled(false);
         statusText.setText("Querying call database and building summary...");
         final boolean meetOnly = scopeSpinner.getSelectedItemPosition() == 0;
+        final boolean excludeMode = filterModeSpinner.getSelectedItemPosition() == 1;
         final int formatIdx = formatSpinner.getSelectedItemPosition();
         final boolean addSummary = includeSummaryCheck.isChecked();
-        final String contactQuery = contactFilterInput.getText().toString().trim().toLowerCase(Locale.US);
+        final List<String> filterTokens = parseFilterTokens(contactFilterInput.getText().toString());
 
-        new Thread(() -> processExport(meetOnly, formatIdx, addSummary, contactQuery)).start();
+        new Thread(() -> processExport(meetOnly, excludeMode, formatIdx, addSummary, filterTokens)).start();
     }
 
-    private void processExport(boolean meetOnly, int formatIdx, boolean addSummary, String contactQuery) {
+    private List<String> parseFilterTokens(String rawInput) {
+        List<String> tokens = new ArrayList<>();
+        if (rawInput == null || rawInput.trim().isEmpty()) return tokens;
+        String[] parts = rawInput.split("[,\\n]+");
+        for (String p : parts) {
+            String trimmed = p.trim().toLowerCase(Locale.US);
+            if (!trimmed.isEmpty()) {
+                tokens.add(trimmed);
+            }
+        }
+        return tokens;
+    }
+
+    private String normalizeDigits(String input) {
+        if (input == null) return "";
+        String digits = input.replaceAll("[^0-9]", "");
+        if (digits.length() > 10) {
+            return digits.substring(digits.length() - 10);
+        }
+        return digits;
+    }
+
+    private boolean matchesAnyFilter(String name, String number, List<String> tokens) {
+        String lowerName = name.toLowerCase(Locale.US);
+        String lowerNum = number.toLowerCase(Locale.US);
+        String normCallDigits = normalizeDigits(number);
+
+        for (String token : tokens) {
+            if (!lowerName.isEmpty() && lowerName.contains(token)) return true;
+            if (!lowerNum.isEmpty() && lowerNum.contains(token)) return true;
+
+            String normTokenDigits = normalizeDigits(token);
+            if (normTokenDigits.length() >= 7 && !normCallDigits.isEmpty() && normCallDigits.contains(normTokenDigits)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void processExport(boolean meetOnly, boolean excludeMode, int formatIdx, boolean addSummary, List<String> filterTokens) {
         List<CallRecord> records = new ArrayList<>();
         SimpleDateFormat dateFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.getDefault());
         SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
@@ -300,8 +349,11 @@ public class MainActivity extends AppCompatActivity {
                     boolean isMeetOrDuo = combined.contains("duo") || combined.contains("meet") || combined.contains("tachyon") || (isVideo && !component.isEmpty());
 
                     if (meetOnly && !isMeetOrDuo) continue;
-                    if (!contactQuery.isEmpty() && !name.toLowerCase(Locale.US).contains(contactQuery) && !number.toLowerCase(Locale.US).contains(contactQuery)) {
-                        continue;
+
+                    if (!filterTokens.isEmpty()) {
+                        boolean matched = matchesAnyFilter(name, number, filterTokens);
+                        if (excludeMode && matched) continue;
+                        if (!excludeMode && !matched) continue;
                     }
 
                     CallRecord rec = new CallRecord();
@@ -332,10 +384,13 @@ public class MainActivity extends AppCompatActivity {
 
             String rangeText = (records.isEmpty()) ? "No matching records" :
                     records.get(records.size() - 1).dateOnly + " to " + records.get(0).dateOnly;
+            String filterSummary = filterTokens.isEmpty() ? "None (All numbers)" :
+                    (excludeMode ? "Excluded (" : "Included Only (") + filterTokens.size() + " rules): " + String.join(", ", filterTokens);
 
             String summaryBlock =
                     "=== OVERALL CALL HISTORY SUMMARY ===\n" +
                     "Scope: " + (meetOnly ? "Google Meet / Duo Only" : "All Device Calls") + "\n" +
+                    "Number/Contact Filter: " + filterSummary + "\n" +
                     "Date Range Covered: " + rangeText + "\n" +
                     "Total Calls: " + records.size() + "\n" +
                     "Video Calls: " + videoCount + " | Audio Calls: " + audioCount + "\n" +
@@ -349,7 +404,7 @@ public class MainActivity extends AppCompatActivity {
             if (formatIdx == 0) {
                 fileName = prefix + stamp + ".xls";
                 mimeType = "application/vnd.ms-excel";
-                payload = buildExcelXml(records, summaryBlock, addSummary, records.size(), videoCount, audioCount, incomingCount, outgoingCount, missedCount, totalDurationSec, rangeText);
+                payload = buildExcelXml(records, addSummary, records.size(), videoCount, audioCount, incomingCount, outgoingCount, missedCount, totalDurationSec, rangeText, filterSummary);
             } else if (formatIdx == 1) {
                 fileName = prefix + stamp + ".csv";
                 mimeType = "text/csv";
@@ -357,7 +412,7 @@ public class MainActivity extends AppCompatActivity {
             } else if (formatIdx == 2) {
                 fileName = prefix + stamp + ".json";
                 mimeType = "application/json";
-                payload = buildJson(records, records.size(), videoCount, audioCount, incomingCount, outgoingCount, missedCount, totalDurationSec, rangeText);
+                payload = buildJson(records, records.size(), videoCount, audioCount, incomingCount, outgoingCount, missedCount, totalDurationSec, rangeText, filterSummary);
             } else {
                 fileName = prefix + stamp + ".txt";
                 mimeType = "text/plain";
@@ -399,8 +454,8 @@ public class MainActivity extends AppCompatActivity {
         return sb.toString();
     }
 
-    private String buildExcelXml(List<CallRecord> records, String summary, boolean addSummary,
-                                 int total, int video, int audio, int inc, int out, int miss, long durSec, String range) {
+    private String buildExcelXml(List<CallRecord> records, boolean addSummary,
+                                 int total, int video, int audio, int inc, int out, int miss, long durSec, String range, String filterSummary) {
         StringBuilder xml = new StringBuilder();
         xml.append("<?xml version=\"1.0\"?>\n<?mso-application progid=\"Excel.Sheet\"?>\n")
            .append("<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">\n");
@@ -409,6 +464,7 @@ public class MainActivity extends AppCompatActivity {
             xml.append("<Worksheet ss:Name=\"Overall Summary\"><Table>\n")
                .append(xmlRow("Metric", "Value"))
                .append(xmlRow("Date Range", range))
+               .append(xmlRow("Number / Contact Filter", filterSummary))
                .append(xmlRow("Total Calls", String.valueOf(total)))
                .append(xmlRow("Video Calls", String.valueOf(video)))
                .append(xmlRow("Audio Calls", String.valueOf(audio)))
@@ -438,9 +494,10 @@ public class MainActivity extends AppCompatActivity {
         return row.toString();
     }
 
-    private String buildJson(List<CallRecord> records, int total, int video, int audio, int inc, int out, int miss, long durSec, String range) {
+    private String buildJson(List<CallRecord> records, int total, int video, int audio, int inc, int out, int miss, long durSec, String range, String filterSummary) {
         StringBuilder sb = new StringBuilder("{\n  \"summary\": {\n");
         sb.append("    \"date_range\": \"").append(range).append("\",\n");
+        sb.append("    \"filter\": \"").append(clean(filterSummary)).append("\",\n");
         sb.append("    \"total_calls\": ").append(total).append(",\n");
         sb.append("    \"video_calls\": ").append(video).append(",\n");
         sb.append("    \"audio_calls\": ").append(audio).append(",\n");
