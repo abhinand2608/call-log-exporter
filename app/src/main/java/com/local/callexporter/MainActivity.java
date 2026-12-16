@@ -1,6 +1,7 @@
 package com.local.callexporter;
 
 import android.Manifest;
+import android.app.Activity;
 import android.app.DatePickerDialog;
 import android.content.ContentResolver;
 import android.content.ContentValues;
@@ -12,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.CallLog;
+import android.provider.ContactsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.InputType;
@@ -23,6 +25,8 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
@@ -52,6 +56,8 @@ public class MainActivity extends AppCompatActivity {
     private Uri lastExportedUri = null;
     private String lastSummaryText = "";
 
+    private ActivityResultLauncher<Intent> contactPickerLauncher;
+
     private static class CallRecord {
         String name, number, direction, mediaMode, dateOnly, timeOnly, durationFormatted, appSource, accountId;
         long durationSec;
@@ -60,6 +66,18 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        contactPickerLauncher = registerForActivityResult(
+                new ActivityResultContracts.StartActivityForResult(),
+                result -> {
+                    if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                        Uri contactUri = result.getData().getData();
+                        if (contactUri != null) {
+                            appendSelectedContactNumber(contactUri);
+                        }
+                    }
+                }
+        );
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout layout = new LinearLayout(this);
@@ -86,7 +104,7 @@ public class MainActivity extends AppCompatActivity {
         dateRow.addView(endDateBtn);
         dateRow.addView(clearDatesBtn);
 
-        // 2. Multi-Number / Contact Filter
+        // 2. Multi-Number / Contact Filter + Pick Contacts Button
         TextView contactLabel = makeLabel("2. Filter Multiple Numbers or Names (Comma-separated):");
         filterModeSpinner = new Spinner(this);
         filterModeSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
@@ -95,8 +113,22 @@ public class MainActivity extends AppCompatActivity {
                         "Exclude (filter out) these numbers / names"
                 }));
 
+        LinearLayout pickerRow = new LinearLayout(this);
+        pickerRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button pickContactBtn = new Button(this);
+        pickContactBtn.setText("+ Pick Contacts");
+        pickContactBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f));
+
+        Button clearFilterBtn = new Button(this);
+        clearFilterBtn.setText("Clear Box");
+        clearFilterBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        pickerRow.addView(pickContactBtn);
+        pickerRow.addView(clearFilterBtn);
+
         contactFilterInput = new EditText(this);
-        contactFilterInput.setHint("e.g. +919876543210, 9123456789, Rahul (blank = all)");
+        contactFilterInput.setHint("Tap '+ Pick Contacts' or type e.g. +919876543210, Rahul");
         contactFilterInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         contactFilterInput.setMinLines(2);
 
@@ -135,12 +167,13 @@ public class MainActivity extends AppCompatActivity {
         statusText = new TextView(this);
         statusText.setPadding(0, 32, 0, 0);
         statusText.setTextSize(14.5f);
-        statusText.setText("Enter comma-separated numbers or names above (or leave blank for all) and tap 'Generate & Save Export'.");
+        statusText.setText("Tap '+ Pick Contacts' to add numbers or leave blank to export all calls.");
 
         layout.addView(rangeLabel);
         layout.addView(dateRow);
         layout.addView(contactLabel);
         layout.addView(filterModeSpinner);
+        layout.addView(pickerRow);
         layout.addView(contactFilterInput);
         layout.addView(scopeLabel);
         layout.addView(scopeSpinner);
@@ -165,6 +198,13 @@ public class MainActivity extends AppCompatActivity {
             endDateBtn.setText("To: Today");
         });
 
+        pickContactBtn.setOnClickListener(v -> {
+            Intent pickIntent = new Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI);
+            contactPickerLauncher.launch(pickIntent);
+        });
+
+        clearFilterBtn.setOnClickListener(v -> contactFilterInput.setText(""));
+
         exportBtn.setOnClickListener(v -> checkPermissionAndExport());
 
         shareBtn.setOnClickListener(v -> {
@@ -185,6 +225,33 @@ public class MainActivity extends AppCompatActivity {
             intent.setData(Uri.fromParts("package", getPackageName(), null));
             startActivity(intent);
         });
+    }
+
+    private void appendSelectedContactNumber(Uri contactUri) {
+        String[] projection = {
+                ContactsContract.CommonDataKinds.Phone.NUMBER,
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+        };
+        try (Cursor cursor = getContentResolver().query(contactUri, projection, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                String rawNumber = cursor.getString(0);
+                String displayName = cursor.getString(1);
+                if (rawNumber != null && !rawNumber.trim().isEmpty()) {
+                    String cleanNumber = rawNumber.replaceAll("[\\s\\-()]", "").trim();
+                    String existing = contactFilterInput.getText().toString().trim();
+                    if (existing.isEmpty()) {
+                        contactFilterInput.setText(cleanNumber);
+                    } else if (!existing.contains(cleanNumber)) {
+                        String sep = existing.endsWith(",") ? " " : ", ";
+                        contactFilterInput.setText(existing + sep + cleanNumber);
+                    }
+                    contactFilterInput.setSelection(contactFilterInput.getText().length());
+                    statusText.setText("Added " + (displayName != null ? displayName : "contact") + " (" + cleanNumber + ") to filter.");
+                }
+            }
+        } catch (Exception e) {
+            statusText.setText("Could not read picked contact: " + e.getMessage());
+        }
     }
 
     private TextView makeLabel(String text) {
