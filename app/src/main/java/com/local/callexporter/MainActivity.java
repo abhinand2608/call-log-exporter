@@ -16,6 +16,7 @@ import android.provider.CallLog;
 import android.provider.ContactsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.provider.Telephony;
 import android.text.InputType;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
@@ -39,8 +40,10 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 public class MainActivity extends AppCompatActivity {
     private static final int PERM_CODE = 101;
@@ -58,9 +61,10 @@ public class MainActivity extends AppCompatActivity {
 
     private ActivityResultLauncher<Intent> contactPickerLauncher;
 
-    private static class CallRecord {
-        String name, number, direction, mediaMode, dateOnly, timeOnly, durationFormatted, appSource, accountId;
-        long durationSec;
+    private static class RecordItem {
+        String category; // "Call" or "SMS"
+        String name, number, direction, mediaMode, dateOnly, timeOnly, durationFormatted, appSource, messageBody;
+        long durationSec, timestampMs;
     }
 
     @Override
@@ -105,7 +109,7 @@ public class MainActivity extends AppCompatActivity {
         dateRow.addView(clearDatesBtn);
 
         // 2. Multi-Number / Contact Filter + Pick Contacts Button
-        TextView contactLabel = makeLabel("2. Filter Multiple Numbers or Names (Comma-separated):");
+        TextView contactLabel = makeLabel("2. Filter Specific Users / Numbers (Comma-separated):");
         filterModeSpinner = new Spinner(this);
         filterModeSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
                 new String[]{
@@ -128,29 +132,34 @@ public class MainActivity extends AppCompatActivity {
         pickerRow.addView(clearFilterBtn);
 
         contactFilterInput = new EditText(this);
-        contactFilterInput.setHint("Tap '+ Pick Contacts' or type e.g. +919876543210, Rahul");
+        contactFilterInput.setHint("Tap '+ Pick Contacts' or type e.g. +919876543210, Rahul (blank = all)");
         contactFilterInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         contactFilterInput.setMinLines(2);
 
-        // 3. Scope Selector (Meet/Duo Only vs All Calls)
-        TextView scopeLabel = makeLabel("3. Call Scope:");
+        // 3. Data Scope Selector (Calls + SMS)
+        TextView scopeLabel = makeLabel("3. What to Export:");
         scopeSpinner = new Spinner(this);
         scopeSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
-                new String[]{"Google Meet / Duo Calls Only", "All Device Call Logs (Cellular + Meet/Duo)"}));
+                new String[]{
+                        "SMS Messages Only",
+                        "Google Meet / Duo Calls Only",
+                        "All Device Call Logs (Cellular + Meet/Duo)",
+                        "Combined: All Calls + SMS Messages"
+                }));
 
         // 4. File Format Selector
         TextView formatLabel = makeLabel("4. Export File Format:");
         formatSpinner = new Spinner(this);
         formatSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
                 new String[]{
-                        "Excel Workbook (.xls - Summary + Logs Tabs)",
+                        "Excel Workbook (.xls - Summary + Records Tabs)",
                         "CSV Spreadsheet (.csv)",
                         "JSON Data (.json)",
-                        "Readable Summary Report (.txt)"
+                        "Readable Chat & Call Report (.txt)"
                 }));
 
         includeSummaryCheck = new CheckBox(this);
-        includeSummaryCheck.setText("Include Overall Call Summary block in export");
+        includeSummaryCheck.setText("Include Overall Summary block in export");
         includeSummaryCheck.setChecked(true);
 
         // 5. Action Buttons
@@ -167,7 +176,7 @@ public class MainActivity extends AppCompatActivity {
         statusText = new TextView(this);
         statusText.setPadding(0, 32, 0, 0);
         statusText.setTextSize(14.5f);
-        statusText.setText("Tap '+ Pick Contacts' to add numbers or leave blank to export all calls.");
+        statusText.setText("Pick a contact or enter numbers above, select 'SMS Messages Only' (or Calls), and tap Generate.");
 
         layout.addView(rangeLabel);
         layout.addView(dateRow);
@@ -204,7 +213,6 @@ public class MainActivity extends AppCompatActivity {
         });
 
         clearFilterBtn.setOnClickListener(v -> contactFilterInput.setText(""));
-
         exportBtn.setOnClickListener(v -> checkPermissionAndExport());
 
         shareBtn.setOnClickListener(v -> {
@@ -217,7 +225,7 @@ public class MainActivity extends AppCompatActivity {
                 shareIntent.setType("text/plain");
             }
             shareIntent.putExtra(Intent.EXTRA_TEXT, lastSummaryText);
-            startActivity(Intent.createChooser(shareIntent, "Share Call History Export"));
+            startActivity(Intent.createChooser(shareIntent, "Share Exported History"));
         });
 
         settingsBtn.setOnClickListener(v -> {
@@ -285,6 +293,9 @@ public class MainActivity extends AppCompatActivity {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.READ_CALL_LOG);
         }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.READ_SMS);
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
             needed.add(Manifest.permission.READ_CONTACTS);
         }
@@ -303,7 +314,9 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == PERM_CODE && ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {
+        boolean hasSms = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED;
+        boolean hasCalls = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED;
+        if (requestCode == PERM_CODE && (hasSms || hasCalls)) {
             runExportInBackground();
         } else {
             statusText.setText("Permission denied. Tap 'Open App Info' -> 3 dots (top right) -> 'Allow restricted settings', then retry.");
@@ -312,14 +325,14 @@ public class MainActivity extends AppCompatActivity {
 
     private void runExportInBackground() {
         exportBtn.setEnabled(false);
-        statusText.setText("Querying call database and building summary...");
-        final boolean meetOnly = scopeSpinner.getSelectedItemPosition() == 0;
+        statusText.setText("Reading device records and building export...");
+        final int scopeIdx = scopeSpinner.getSelectedItemPosition(); // 0=SMS, 1=Meet/Duo, 2=All Calls, 3=Combined
         final boolean excludeMode = filterModeSpinner.getSelectedItemPosition() == 1;
         final int formatIdx = formatSpinner.getSelectedItemPosition();
         final boolean addSummary = includeSummaryCheck.isChecked();
         final List<String> filterTokens = parseFilterTokens(contactFilterInput.getText().toString());
 
-        new Thread(() -> processExport(meetOnly, excludeMode, formatIdx, addSummary, filterTokens)).start();
+        new Thread(() -> processExport(scopeIdx, excludeMode, formatIdx, addSummary, filterTokens)).start();
     }
 
     private List<String> parseFilterTokens(String rawInput) {
@@ -328,9 +341,7 @@ public class MainActivity extends AppCompatActivity {
         String[] parts = rawInput.split("[,\\n]+");
         for (String p : parts) {
             String trimmed = p.trim().toLowerCase(Locale.US);
-            if (!trimmed.isEmpty()) {
-                tokens.add(trimmed);
-            }
+            if (!trimmed.isEmpty()) tokens.add(trimmed);
         }
         return tokens;
     }
@@ -338,10 +349,7 @@ public class MainActivity extends AppCompatActivity {
     private String normalizeDigits(String input) {
         if (input == null) return "";
         String digits = input.replaceAll("[^0-9]", "");
-        if (digits.length() > 10) {
-            return digits.substring(digits.length() - 10);
-        }
-        return digits;
+        return digits.length() > 10 ? digits.substring(digits.length() - 10) : digits;
     }
 
     private boolean matchesAnyFilter(String name, String number, List<String> tokens) {
@@ -361,117 +369,207 @@ public class MainActivity extends AppCompatActivity {
         return false;
     }
 
-    private void processExport(boolean meetOnly, boolean excludeMode, int formatIdx, boolean addSummary, List<String> filterTokens) {
-        List<CallRecord> records = new ArrayList<>();
+    private Map<String, String> buildContactMap() {
+        Map<String, String> map = new HashMap<>();
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return map;
+        }
+        String[] proj = {ContactsContract.CommonDataKinds.Phone.NUMBER, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME};
+        try (Cursor c = getContentResolver().query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI, proj, null, null, null)) {
+            if (c != null) {
+                while (c.moveToNext()) {
+                    String num = c.getString(0);
+                    String name = c.getString(1);
+                    if (num != null && name != null) {
+                        String norm = normalizeDigits(num);
+                        if (!norm.isEmpty()) map.put(norm, clean(name));
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return map;
+    }
+
+    private void processExport(int scopeIdx, boolean excludeMode, int formatIdx, boolean addSummary, List<String> filterTokens) {
+        List<RecordItem> records = new ArrayList<>();
         SimpleDateFormat dateFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.getDefault());
         SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
 
-        int incomingCount = 0, outgoingCount = 0, missedCount = 0, videoCount = 0, audioCount = 0;
+        boolean wantSms = (scopeIdx == 0 || scopeIdx == 3);
+        boolean wantCalls = (scopeIdx == 1 || scopeIdx == 2 || scopeIdx == 3);
+        boolean meetOnly = (scopeIdx == 1);
+
+        int callCount = 0, smsCount = 0, smsReceived = 0, smsSent = 0;
+        int incomingCalls = 0, outgoingCalls = 0, missedCalls = 0, videoCalls = 0, audioCalls = 0;
         long totalDurationSec = 0L;
 
-        String[] projection = {
-                CallLog.Calls.CACHED_NAME,
-                CallLog.Calls.NUMBER,
-                CallLog.Calls.TYPE,
-                CallLog.Calls.DATE,
-                CallLog.Calls.DURATION,
-                CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME,
-                CallLog.Calls.PHONE_ACCOUNT_ID,
-                CallLog.Calls.CACHED_NUMBER_LABEL,
-                CallLog.Calls.FEATURES
-        };
+        Map<String, String> contactLookup = buildContactMap();
 
         StringBuilder selection = new StringBuilder("1=1");
         List<String> args = new ArrayList<>();
         if (startMillis > 0L) {
-            selection.append(" AND ").append(CallLog.Calls.DATE).append(" >= ?");
+            selection.append(" AND date >= ?");
             args.add(String.valueOf(startMillis));
         }
         if (endMillis > 0L) {
-            selection.append(" AND ").append(CallLog.Calls.DATE).append(" <= ?");
+            selection.append(" AND date <= ?");
             args.add(String.valueOf(endMillis));
         }
+        String[] selArgs = args.toArray(new String[0]);
 
-        try (Cursor cursor = getContentResolver().query(
-                CallLog.Calls.CONTENT_URI,
-                projection,
-                selection.toString(),
-                args.toArray(new String[0]),
-                CallLog.Calls.DATE + " DESC"
-        )) {
-            if (cursor != null) {
-                while (cursor.moveToNext()) {
-                    String name = clean(cursor.getString(0));
-                    String number = clean(cursor.getString(1));
-                    int rawType = cursor.getInt(2);
-                    long dateMs = cursor.getLong(3);
-                    long durSec = cursor.getLong(4);
-                    String component = clean(cursor.getString(5));
-                    String accountId = clean(cursor.getString(6));
-                    String label = clean(cursor.getString(7));
-                    int features = cursor.getInt(8);
+        try {
+            // 1. Read SMS Messages
+            if (wantSms && ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED) {
+                String[] smsProj = {
+                        Telephony.Sms.ADDRESS,
+                        Telephony.Sms.BODY,
+                        Telephony.Sms.DATE,
+                        Telephony.Sms.TYPE
+                };
+                try (Cursor cursor = getContentResolver().query(
+                        Telephony.Sms.CONTENT_URI, smsProj, selection.toString(), selArgs, "date DESC")) {
+                    if (cursor != null) {
+                        while (cursor.moveToNext()) {
+                            String address = clean(cursor.getString(0));
+                            String body = clean(cursor.getString(1));
+                            long dateMs = cursor.getLong(2);
+                            int smsType = cursor.getInt(3);
 
-                    String combined = (name + " " + number + " " + component + " " + accountId + " " + label).toLowerCase(Locale.US);
-                    boolean isVideo = (features & CallLog.Calls.FEATURES_VIDEO) != 0 || combined.contains("video");
-                    boolean isMeetOrDuo = combined.contains("duo") || combined.contains("meet") || combined.contains("tachyon") || (isVideo && !component.isEmpty());
+                            String resolvedName = contactLookup.getOrDefault(normalizeDigits(address), "");
+                            if (!filterTokens.isEmpty()) {
+                                boolean matched = matchesAnyFilter(resolvedName, address, filterTokens);
+                                if (excludeMode && matched) continue;
+                                if (!excludeMode && !matched) continue;
+                            }
 
-                    if (meetOnly && !isMeetOrDuo) continue;
+                            RecordItem item = new RecordItem();
+                            item.category = "SMS";
+                            item.name = resolvedName.isEmpty() ? address : resolvedName;
+                            item.number = address;
+                            item.direction = mapSmsType(smsType);
+                            item.mediaMode = "Text";
+                            Date d = new Date(dateMs);
+                            item.dateOnly = dateFmt.format(d);
+                            item.timeOnly = timeFmt.format(d);
+                            item.durationSec = 0;
+                            item.durationFormatted = "-";
+                            item.appSource = "SMS";
+                            item.messageBody = body;
+                            item.timestampMs = dateMs;
+                            records.add(item);
 
-                    if (!filterTokens.isEmpty()) {
-                        boolean matched = matchesAnyFilter(name, number, filterTokens);
-                        if (excludeMode && matched) continue;
-                        if (!excludeMode && !matched) continue;
+                            smsCount++;
+                            if (smsType == Telephony.Sms.MESSAGE_TYPE_INBOX) smsReceived++;
+                            else if (smsType == Telephony.Sms.MESSAGE_TYPE_SENT) smsSent++;
+                        }
                     }
-
-                    CallRecord rec = new CallRecord();
-                    rec.name = name.isEmpty() ? "Unknown" : name;
-                    rec.number = number;
-                    rec.direction = mapType(rawType);
-                    rec.mediaMode = isVideo ? "Video" : "Audio";
-                    Date d = new Date(dateMs);
-                    rec.dateOnly = dateFmt.format(d);
-                    rec.timeOnly = timeFmt.format(d);
-                    rec.durationSec = durSec;
-                    rec.durationFormatted = formatDuration(durSec);
-                    rec.appSource = isMeetOrDuo ? "Google Meet / Duo" : (component.isEmpty() ? "Phone / Cellular" : component);
-                    rec.accountId = accountId;
-
-                    records.add(rec);
-
-                    if (rawType == CallLog.Calls.INCOMING_TYPE) incomingCount++;
-                    else if (rawType == CallLog.Calls.OUTGOING_TYPE) outgoingCount++;
-                    else if (rawType == CallLog.Calls.MISSED_TYPE || rawType == CallLog.Calls.REJECTED_TYPE) missedCount++;
-
-                    if (isVideo) videoCount++;
-                    else audioCount++;
-
-                    totalDurationSec += durSec;
                 }
             }
 
-            String rangeText = (records.isEmpty()) ? "No matching records" :
+            // 2. Read Call Logs
+            if (wantCalls && ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {
+                String[] callProj = {
+                        CallLog.Calls.CACHED_NAME,
+                        CallLog.Calls.NUMBER,
+                        CallLog.Calls.TYPE,
+                        CallLog.Calls.DATE,
+                        CallLog.Calls.DURATION,
+                        CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME,
+                        CallLog.Calls.PHONE_ACCOUNT_ID,
+                        CallLog.Calls.CACHED_NUMBER_LABEL,
+                        CallLog.Calls.FEATURES
+                };
+                try (Cursor cursor = getContentResolver().query(
+                        CallLog.Calls.CONTENT_URI, callProj, selection.toString(), selArgs, "date DESC")) {
+                    if (cursor != null) {
+                        while (cursor.moveToNext()) {
+                            String name = clean(cursor.getString(0));
+                            String number = clean(cursor.getString(1));
+                            if (name.isEmpty()) {
+                                name = contactLookup.getOrDefault(normalizeDigits(number), "");
+                            }
+                            int rawType = cursor.getInt(2);
+                            long dateMs = cursor.getLong(3);
+                            long durSec = cursor.getLong(4);
+                            String component = clean(cursor.getString(5));
+                            String accountId = clean(cursor.getString(6));
+                            String label = clean(cursor.getString(7));
+                            int features = cursor.getInt(8);
+
+                            String combined = (name + " " + number + " " + component + " " + accountId + " " + label).toLowerCase(Locale.US);
+                            boolean isVideo = (features & CallLog.Calls.FEATURES_VIDEO) != 0 || combined.contains("video");
+                            boolean isMeetOrDuo = combined.contains("duo") || combined.contains("meet") || combined.contains("tachyon") || (isVideo && !component.isEmpty());
+
+                            if (meetOnly && !isMeetOrDuo) continue;
+
+                            if (!filterTokens.isEmpty()) {
+                                boolean matched = matchesAnyFilter(name, number, filterTokens);
+                                if (excludeMode && matched) continue;
+                                if (!excludeMode && !matched) continue;
+                            }
+
+                            RecordItem item = new RecordItem();
+                            item.category = "Call";
+                            item.name = name.isEmpty() ? "Unknown" : name;
+                            item.number = number;
+                            item.direction = mapCallType(rawType);
+                            item.mediaMode = isVideo ? "Video" : "Audio";
+                            Date d = new Date(dateMs);
+                            item.dateOnly = dateFmt.format(d);
+                            item.timeOnly = timeFmt.format(d);
+                            item.durationSec = durSec;
+                            item.durationFormatted = formatDuration(durSec);
+                            item.appSource = isMeetOrDuo ? "Google Meet / Duo" : (component.isEmpty() ? "Phone / Cellular" : component);
+                            item.messageBody = "";
+                            item.timestampMs = dateMs;
+                            records.add(item);
+
+                            callCount++;
+                            if (rawType == CallLog.Calls.INCOMING_TYPE) incomingCalls++;
+                            else if (rawType == CallLog.Calls.OUTGOING_TYPE) outgoingCalls++;
+                            else if (rawType == CallLog.Calls.MISSED_TYPE || rawType == CallLog.Calls.REJECTED_TYPE) missedCalls++;
+
+                            if (isVideo) videoCalls++;
+                            else audioCalls++;
+                            totalDurationSec += durSec;
+                        }
+                    }
+                }
+            }
+
+            // Sort newest first across combined list
+            records.sort((a, b) -> Long.compare(b.timestampMs, a.timestampMs));
+
+            String rangeText = records.isEmpty() ? "No matching records" :
                     records.get(records.size() - 1).dateOnly + " to " + records.get(0).dateOnly;
-            String filterSummary = filterTokens.isEmpty() ? "None (All numbers)" :
+            String filterSummary = filterTokens.isEmpty() ? "None (All contacts)" :
                     (excludeMode ? "Excluded (" : "Included Only (") + filterTokens.size() + " rules): " + String.join(", ", filterTokens);
 
-            String summaryBlock =
-                    "=== OVERALL CALL HISTORY SUMMARY ===\n" +
-                    "Scope: " + (meetOnly ? "Google Meet / Duo Only" : "All Device Calls") + "\n" +
-                    "Number/Contact Filter: " + filterSummary + "\n" +
-                    "Date Range Covered: " + rangeText + "\n" +
-                    "Total Calls: " + records.size() + "\n" +
-                    "Video Calls: " + videoCount + " | Audio Calls: " + audioCount + "\n" +
-                    "Incoming: " + incomingCount + " | Outgoing: " + outgoingCount + " | Missed/Rejected: " + missedCount + "\n" +
-                    "Total Talk Duration: " + formatDuration(totalDurationSec) + " (" + totalDurationSec + " sec)\n";
+            StringBuilder sbSum = new StringBuilder("=== EXPORT HISTORY SUMMARY ===\n");
+            sbSum.append("User/Number Filter: ").append(filterSummary).append("\n");
+            sbSum.append("Date Range Covered: ").append(rangeText).append("\n");
+            if (wantSms) {
+                sbSum.append("Total SMS Messages: ").append(smsCount)
+                     .append(" (Received: ").append(smsReceived).append(" | Sent: ").append(smsSent).append(")\n");
+            }
+            if (wantCalls) {
+                sbSum.append("Total Calls: ").append(callCount)
+                     .append(" (Video: ").append(videoCalls).append(" | Audio: ").append(audioCalls).append(")\n");
+                sbSum.append("Call Breakdown: Incoming ").append(incomingCalls)
+                     .append(" | Outgoing ").append(outgoingCalls).append(" | Missed ").append(missedCalls).append("\n");
+                sbSum.append("Total Talk Duration: ").append(formatDuration(totalDurationSec))
+                     .append(" (").append(totalDurationSec).append(" sec)\n");
+            }
+            String summaryBlock = sbSum.toString();
 
             String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-            String prefix = meetOnly ? "Meet_Duo_Calls_" : "All_Calls_";
+            String prefix = scopeIdx == 0 ? "SMS_History_" : (scopeIdx == 1 ? "Meet_Duo_" : (scopeIdx == 2 ? "Call_History_" : "Calls_And_SMS_"));
             String fileName, mimeType, payload;
 
             if (formatIdx == 0) {
                 fileName = prefix + stamp + ".xls";
                 mimeType = "application/vnd.ms-excel";
-                payload = buildExcelXml(records, addSummary, records.size(), videoCount, audioCount, incomingCount, outgoingCount, missedCount, totalDurationSec, rangeText, filterSummary);
+                payload = buildExcelXml(records, addSummary, smsCount, smsReceived, smsSent, callCount, videoCalls, audioCalls, totalDurationSec, rangeText, filterSummary);
             } else if (formatIdx == 1) {
                 fileName = prefix + stamp + ".csv";
                 mimeType = "text/csv";
@@ -479,7 +577,7 @@ public class MainActivity extends AppCompatActivity {
             } else if (formatIdx == 2) {
                 fileName = prefix + stamp + ".json";
                 mimeType = "application/json";
-                payload = buildJson(records, records.size(), videoCount, audioCount, incomingCount, outgoingCount, missedCount, totalDurationSec, rangeText, filterSummary);
+                payload = buildJson(records, smsCount, callCount, totalDurationSec, rangeText, filterSummary);
             } else {
                 fileName = prefix + stamp + ".txt";
                 mimeType = "text/plain";
@@ -505,24 +603,22 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private String buildCsv(List<CallRecord> records, String summary, boolean addSummary) {
+    private String buildCsv(List<RecordItem> records, String summary, boolean addSummary) {
         StringBuilder sb = new StringBuilder();
         if (addSummary) {
-            for (String line : summary.split("\n")) {
-                sb.append("# ").append(line).append("\n");
-            }
+            for (String line : summary.split("\n")) sb.append("# ").append(line).append("\n");
             sb.append("\n");
         }
-        sb.append("Name,Number,Call_Mode,Direction,Date,Time,Duration_HHMMSS,Duration_Seconds,App_Source,Account_ID\n");
-        for (CallRecord r : records) {
-            sb.append(String.format(Locale.US, "\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",%d,\"%s\",\"%s\"\n",
-                    r.name, r.number, r.mediaMode, r.direction, r.dateOnly, r.timeOnly, r.durationFormatted, r.durationSec, r.appSource, r.accountId));
+        sb.append("Record_Type,Name,Number,Direction,Mode,Date,Time,Duration_HHMMSS,Source,SMS_Message_Body\n");
+        for (RecordItem r : records) {
+            sb.append(String.format(Locale.US, "\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"\n",
+                    r.category, r.name, r.number, r.direction, r.mediaMode, r.dateOnly, r.timeOnly, r.durationFormatted, r.appSource, r.messageBody));
         }
         return sb.toString();
     }
 
-    private String buildExcelXml(List<CallRecord> records, boolean addSummary,
-                                 int total, int video, int audio, int inc, int out, int miss, long durSec, String range, String filterSummary) {
+    private String buildExcelXml(List<RecordItem> records, boolean addSummary, int smsCount, int smsRec, int smsSent,
+                                 int callCount, int video, int audio, long durSec, String range, String filterSummary) {
         StringBuilder xml = new StringBuilder();
         xml.append("<?xml version=\"1.0\"?>\n<?mso-application progid=\"Excel.Sheet\"?>\n")
            .append("<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">\n");
@@ -531,21 +627,17 @@ public class MainActivity extends AppCompatActivity {
             xml.append("<Worksheet ss:Name=\"Overall Summary\"><Table>\n")
                .append(xmlRow("Metric", "Value"))
                .append(xmlRow("Date Range", range))
-               .append(xmlRow("Number / Contact Filter", filterSummary))
-               .append(xmlRow("Total Calls", String.valueOf(total)))
-               .append(xmlRow("Video Calls", String.valueOf(video)))
-               .append(xmlRow("Audio Calls", String.valueOf(audio)))
-               .append(xmlRow("Incoming Calls", String.valueOf(inc)))
-               .append(xmlRow("Outgoing Calls", String.valueOf(out)))
-               .append(xmlRow("Missed / Rejected", String.valueOf(miss)))
-               .append(xmlRow("Total Talk Duration", formatDuration(durSec) + " (" + durSec + " sec)"))
+               .append(xmlRow("User / Number Filter", filterSummary))
+               .append(xmlRow("Total SMS Messages", smsCount + " (Received: " + smsRec + ", Sent: " + smsSent + ")"))
+               .append(xmlRow("Total Calls", callCount + " (Video: " + video + ", Audio: " + audio + ")"))
+               .append(xmlRow("Total Call Duration", formatDuration(durSec) + " (" + durSec + " sec)"))
                .append("</Table></Worksheet>\n");
         }
 
-        xml.append("<Worksheet ss:Name=\"Call Logs\"><Table>\n")
-           .append(xmlRow("Name", "Number", "Video / Audio", "Direction", "Date", "Time", "Duration (HH:MM:SS)", "Duration (Sec)", "App Source", "Account ID"));
-        for (CallRecord r : records) {
-            xml.append(xmlRow(r.name, r.number, r.mediaMode, r.direction, r.dateOnly, r.timeOnly, r.durationFormatted, String.valueOf(r.durationSec), r.appSource, r.accountId));
+        xml.append("<Worksheet ss:Name=\"Records\"><Table>\n")
+           .append(xmlRow("Record Type", "Name", "Number", "Direction", "Mode", "Date", "Time", "Duration", "Source", "SMS Message Body"));
+        for (RecordItem r : records) {
+            xml.append(xmlRow(r.category, r.name, r.number, r.direction, r.mediaMode, r.dateOnly, r.timeOnly, r.durationFormatted, r.appSource, r.messageBody));
         }
         xml.append("</Table></Worksheet>\n</Workbook>");
         return xml.toString();
@@ -561,41 +653,40 @@ public class MainActivity extends AppCompatActivity {
         return row.toString();
     }
 
-    private String buildJson(List<CallRecord> records, int total, int video, int audio, int inc, int out, int miss, long durSec, String range, String filterSummary) {
+    private String buildJson(List<RecordItem> records, int smsCount, int callCount, long durSec, String range, String filterSummary) {
         StringBuilder sb = new StringBuilder("{\n  \"summary\": {\n");
         sb.append("    \"date_range\": \"").append(range).append("\",\n");
         sb.append("    \"filter\": \"").append(clean(filterSummary)).append("\",\n");
-        sb.append("    \"total_calls\": ").append(total).append(",\n");
-        sb.append("    \"video_calls\": ").append(video).append(",\n");
-        sb.append("    \"audio_calls\": ").append(audio).append(",\n");
-        sb.append("    \"incoming\": ").append(inc).append(",\n");
-        sb.append("    \"outgoing\": ").append(out).append(",\n");
-        sb.append("    \"missed_rejected\": ").append(miss).append(",\n");
-        sb.append("    \"total_duration_seconds\": ").append(durSec).append(",\n");
-        sb.append("    \"total_duration_formatted\": \"").append(formatDuration(durSec)).append("\"\n  },\n  \"calls\": [\n");
+        sb.append("    \"total_sms\": ").append(smsCount).append(",\n");
+        sb.append("    \"total_calls\": ").append(callCount).append(",\n");
+        sb.append("    \"total_duration_formatted\": \"").append(formatDuration(durSec)).append("\"\n  },\n  \"records\": [\n");
         for (int i = 0; i < records.size(); i++) {
-            CallRecord r = records.get(i);
+            RecordItem r = records.get(i);
             sb.append("    {")
+              .append("\"type\":\"").append(r.category).append("\",")
               .append("\"name\":\"").append(r.name).append("\",")
               .append("\"number\":\"").append(r.number).append("\",")
-              .append("\"mode\":\"").append(r.mediaMode).append("\",")
               .append("\"direction\":\"").append(r.direction).append("\",")
               .append("\"date\":\"").append(r.dateOnly).append("\",")
               .append("\"time\":\"").append(r.timeOnly).append("\",")
               .append("\"duration\":\"").append(r.durationFormatted).append("\",")
-              .append("\"duration_sec\":").append(r.durationSec).append(",")
-              .append("\"source\":\"").append(r.appSource).append("\"}")
+              .append("\"message\":\"").append(r.messageBody).append("\"}")
               .append(i < records.size() - 1 ? ",\n" : "\n");
         }
         sb.append("  ]\n}");
         return sb.toString();
     }
 
-    private String buildTextReport(List<CallRecord> records, String summary) {
-        StringBuilder sb = new StringBuilder(summary).append("\n=== DETAILED CALL LOG ===\n");
-        for (CallRecord r : records) {
-            sb.append(String.format(Locale.US, "%s %s | %-5s | %-8s | %s (%s) | Duration: %s | %s\n",
-                    r.dateOnly, r.timeOnly, r.mediaMode, r.direction, r.name, r.number, r.durationFormatted, r.appSource));
+    private String buildTextReport(List<RecordItem> records, String summary) {
+        StringBuilder sb = new StringBuilder(summary).append("\n=== DETAILED RECORDS ===\n");
+        for (RecordItem r : records) {
+            if ("SMS".equals(r.category)) {
+                sb.append(String.format(Locale.US, "[SMS] %s %s | %-8s | %s (%s): %s\n",
+                        r.dateOnly, r.timeOnly, r.direction, r.name, r.number, r.messageBody));
+            } else {
+                sb.append(String.format(Locale.US, "[CALL] %s %s | %-5s | %-8s | %s (%s) | Duration: %s | %s\n",
+                        r.dateOnly, r.timeOnly, r.mediaMode, r.direction, r.name, r.number, r.durationFormatted, r.appSource));
+            }
         }
         return sb.toString();
     }
@@ -633,16 +724,26 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private String clean(String val) {
-        return val == null ? "" : val.replace("\"", "'").replace("\n", " ").trim();
+        return val == null ? "" : val.replace("\"", "'").replace("\r", " ").replace("\n", " ").trim();
     }
 
-    private String mapType(int type) {
+    private String mapCallType(int type) {
         switch (type) {
             case CallLog.Calls.INCOMING_TYPE: return "Incoming";
             case CallLog.Calls.OUTGOING_TYPE: return "Outgoing";
             case CallLog.Calls.MISSED_TYPE: return "Missed";
             case CallLog.Calls.REJECTED_TYPE: return "Rejected";
             case CallLog.Calls.BLOCKED_TYPE: return "Blocked";
+            default: return "Other (" + type + ")";
+        }
+    }
+
+    private String mapSmsType(int type) {
+        switch (type) {
+            case Telephony.Sms.MESSAGE_TYPE_INBOX: return "Received";
+            case Telephony.Sms.MESSAGE_TYPE_SENT: return "Sent";
+            case Telephony.Sms.MESSAGE_TYPE_DRAFT: return "Draft";
+            case Telephony.Sms.MESSAGE_TYPE_OUTBOX: return "Outbox";
             default: return "Other (" + type + ")";
         }
     }
