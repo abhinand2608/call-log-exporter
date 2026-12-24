@@ -584,4 +584,18 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         tv.setPadding(0, 10, 0, 4);
         return tv;
     }
+
+    private long parseDateTimeToMillis(String rawDate, String rawTime) {
+        String d = formatDateDdMmYyyy(rawDate);
+        String t = formatTimeAmPm(rawTime);
+        String combined = d + " " + t;
+        String[] patterns = {"dd/MM/yyyy h:mm:ss a", "dd/MM/yyyy h:mm a"};
+        for (String pat : patterns) {
+            try {
+                Date parsed = new SimpleDateFormat(pat, Locale.US).parse(combined);
+                if (parsed != null) return parsed.getTime();
+            } catch (Exception ignored) {}
+        }
+        return Long.MAX_VALUE;
+    }
 }
