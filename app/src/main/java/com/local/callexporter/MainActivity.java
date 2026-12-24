@@ -170,6 +170,14 @@ public class MainActivity extends AppCompatActivity {
         shareBtn.setText("Share Last Export (WhatsApp / Drive / Email)");
         shareBtn.setEnabled(false);
 
+        Button ocrReaderBtn = new Button(this);
+        ocrReaderBtn.setText("Open Screenshot OCR Reader (SMS / Telegram)");
+        ocrReaderBtn.setAllCaps(false);
+        ocrReaderBtn.setBackgroundColor(Color.parseColor("#553C9A"));
+        ocrReaderBtn.setTextColor(Color.WHITE);
+        root.addView(ocrReaderBtn);
+        ocrReaderBtn.setOnClickListener(v -> startActivity(new Intent(this, ScreenshotOcrActivity.class)));
+
         Button settingsBtn = new Button(this);
         settingsBtn.setText("Open App Info (Enable Restricted Settings)");
 

@@ -10,7 +10,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="Call and SMS Exporter Pro"
+        android:label="Call, SMS and OCR Exporter"
         android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
 
         <activity
@@ -22,6 +22,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".ScreenshotOcrActivity"
+            android:exported="false"
+            android:label="Screenshot OCR Reader"
+            android:parentActivityName=".MainActivity" />
 
     </application>
 </manifest>

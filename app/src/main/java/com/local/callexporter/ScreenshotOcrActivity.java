@@ -1,0 +1,512 @@
+package com.local.callexporter;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.view.View;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.appcompat.app.AppCompatActivity;
+
+import com.google.android.gms.tasks.Tasks;
+import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.text.Text;
+import com.google.mlkit.vision.text.TextRecognition;
+import com.google.mlkit.vision.text.TextRecognizer;
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class ScreenshotOcrActivity extends AppCompatActivity {
+
+    private static final Pattern TIME_PATTERN = Pattern.compile("\\b(1[0-2]|0?[1-9]):[0-5][0-9]\\s*(?:AM|PM|am|pm)|\\b([01]?[0-9]|2[0-3]):[0-5][0-9]\\b");
+    private static final Pattern DATE_PATTERN = Pattern.compile(
+            "^(today|yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|" +
+            "\\d{1,2}[/-]\\d{1,2}[/-]\\d{2,4}|" +
+            "(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\s+\\d{1,2}(?:,?\\s+\\d{4})?|" +
+            "\\d{1,2}\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\\s+\\d{4})?)$",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static class ChatMessage {
+        int screenshotIndex, absoluteTopY;
+        String appType, dateLabel, timeLabel, sender, text;
+    }
+
+    private Spinner appTypeSpinner, formatSpinner;
+    private EditText otherNameInput, myNameInput;
+    private CheckBox enhanceLowQualityCheck, longScreenshotTileCheck;
+    private Button pickImagesBtn, exportBtn, shareBtn;
+    private TextView statusText, previewText;
+
+    private final List<ChatMessage> parsedMessages = new ArrayList<>();
+    private Uri lastExportUri = null;
+    private ActivityResultLauncher<Intent> imagePickerLauncher;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        imagePickerLauncher = registerForActivityResult(
+                new ActivityResultContracts.StartActivityForResult(),
+                result -> {
+                    if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                        List<Uri> uris = new ArrayList<>();
+                        Intent data = result.getData();
+                        if (data.getClipData() != null) {
+                            ClipData clip = data.getClipData();
+                            for (int i = 0; i < clip.getItemCount(); i++) {
+                                uris.add(clip.getItemAt(i).getUri());
+                            }
+                        } else if (data.getData() != null) {
+                            uris.add(data.getData());
+                        }
+                        if (!uris.isEmpty()) runBatchOcr(uris);
+                    }
+                }
+        );
+
+        buildUi();
+    }
+
+    private void buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.parseColor("#F4F6F9"));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(36, 36, 36, 48);
+
+        TextView title = new TextView(this);
+        title.setText("Offline Screenshot OCR Reader Pro");
+        title.setTextSize(20f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(Color.parseColor("#1A202C"));
+
+        TextView sub = new TextView(this);
+        sub.setText("Supports Long Scrolling Screenshots & Low-Quality Images • 100% Offline");
+        sub.setTextSize(12.5f);
+        sub.setTextColor(Color.parseColor("#4A5568"));
+        sub.setPadding(0, 4, 0, 20);
+
+        root.addView(title);
+        root.addView(sub);
+
+        LinearLayout card1 = createCard();
+        card1.addView(makeHeader("1. Screenshot Source & Names"));
+        card1.addView(makeLabel("Chat App Format:"));
+        appTypeSpinner = new Spinner(this);
+        appTypeSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"Auto-Detect (SMS / Telegram / WhatsApp)", "Telegram", "SMS / Messages", "WhatsApp"}));
+        card1.addView(appTypeSpinner);
+
+        card1.addView(makeLabel("Other Person's Name (Left Bubbles / Receiver):"));
+        otherNameInput = new EditText(this);
+        otherNameInput.setHint("e.g. Rahul (defaults to Receiver)");
+        card1.addView(otherNameInput);
+
+        card1.addView(makeLabel("Your Name (Right Bubbles / Sender):"));
+        myNameInput = new EditText(this);
+        myNameInput.setText("Me");
+        card1.addView(myNameInput);
+        root.addView(card1);
+
+        LinearLayout card2 = createCard();
+        card2.addView(makeHeader("2. Advanced OCR Engine Options"));
+        longScreenshotTileCheck = new CheckBox(this);
+        longScreenshotTileCheck.setText("Enable Long-Screenshot Tiling (best for tall scrolling images)");
+        longScreenshotTileCheck.setChecked(true);
+        card2.addView(longScreenshotTileCheck);
+
+        enhanceLowQualityCheck = new CheckBox(this);
+        enhanceLowQualityCheck.setText("Enhance Low-Quality Images (upscale + contrast boost + grayscale)");
+        enhanceLowQualityCheck.setChecked(true);
+        card2.addView(enhanceLowQualityCheck);
+
+        card2.addView(makeLabel("Export Format:"));
+        formatSpinner = new Spinner(this);
+        formatSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"Excel Workbook (.xls)", "CSV Spreadsheet (.csv)", "JSON Structured Data (.json)", "Readable Chat Transcript (.txt)"}));
+        card2.addView(formatSpinner);
+        root.addView(card2);
+
+        pickImagesBtn = new Button(this);
+        pickImagesBtn.setText("Select Screenshots (Single or Batch)");
+        pickImagesBtn.setAllCaps(false);
+        pickImagesBtn.setBackgroundColor(Color.parseColor("#2B6CB0"));
+        pickImagesBtn.setTextColor(Color.WHITE);
+
+        exportBtn = new Button(this);
+        exportBtn.setText("Export Parsed Chat to Downloads");
+        exportBtn.setAllCaps(false);
+        exportBtn.setBackgroundColor(Color.parseColor("#2F855A"));
+        exportBtn.setTextColor(Color.WHITE);
+        exportBtn.setEnabled(false);
+
+        shareBtn = new Button(this);
+        shareBtn.setText("Share Last Exported Chat File");
+        shareBtn.setAllCaps(false);
+        shareBtn.setEnabled(false);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 10, 0, 10);
+        pickImagesBtn.setLayoutParams(lp);
+        exportBtn.setLayoutParams(lp);
+
+        root.addView(pickImagesBtn);
+        root.addView(exportBtn);
+        root.addView(shareBtn);
+
+        LinearLayout card3 = createCard();
+        card3.addView(makeHeader("3. OCR Status & Parsed Conversation Preview"));
+        statusText = new TextView(this);
+        statusText.setText("Tap 'Select Screenshots' to scan one or more SMS/Telegram screenshots offline.");
+        statusText.setTextSize(13.5f);
+        card3.addView(statusText);
+
+        previewText = new TextView(this);
+        previewText.setTypeface(Typeface.MONOSPACE);
+        previewText.setTextSize(12f);
+        previewText.setPadding(0, 16, 0, 0);
+        previewText.setVisibility(View.GONE);
+        card3.addView(previewText);
+        root.addView(card3);
+
+        scroll.addView(root);
+        setContentView(scroll);
+
+        pickImagesBtn.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("image/*");
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            imagePickerLauncher.launch(intent);
+        });
+
+        exportBtn.setOnClickListener(v -> exportParsedChat());
+        shareBtn.setOnClickListener(v -> {
+            if (lastExportUri != null) {
+                Intent share = new Intent(Intent.ACTION_SEND);
+                share.setType("*/*");
+                share.putExtra(Intent.EXTRA_STREAM, lastExportUri);
+                share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(Intent.createChooser(share, "Share OCR Chat Export"));
+            }
+        });
+    }
+
+    private void runBatchOcr(List<Uri> imageUris) {
+        pickImagesBtn.setEnabled(false);
+        exportBtn.setEnabled(false);
+        statusText.setText("Scanning " + imageUris.size() + " screenshot(s) offline with ML Kit...");
+
+        final String appLabel = appTypeSpinner.getSelectedItem().toString();
+        final String otherName = otherNameInput.getText().toString().trim().isEmpty() ? "Receiver" : otherNameInput.getText().toString().trim();
+        final String myName = myNameInput.getText().toString().trim().isEmpty() ? "Me" : myNameInput.getText().toString().trim();
+        final boolean useTiling = longScreenshotTileCheck.isChecked();
+        final boolean enhanceImage = enhanceLowQualityCheck.isChecked();
+
+        new Thread(() -> {
+            TextRecognizer recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+            List<ChatMessage> allMsgs = new ArrayList<>();
+            int senderCount = 0, receiverCount = 0, totalTilesProcessed = 0;
+
+            try {
+                for (int idx = 0; idx < imageUris.size(); idx++) {
+                    Bitmap fullBitmap = loadFullResolutionBitmap(imageUris.get(idx));
+                    if (fullBitmap == null) continue;
+
+                    int imgW = fullBitmap.getWidth(), imgH = fullBitmap.getHeight();
+                    String currentDate = "Unknown Date";
+                    int topCutoff = (int) (imgH * 0.03f), bottomCutoff = (int) (imgH * 0.96f);
+
+                    int tileHeight = (useTiling && imgH > imgW * 2.2f) ? (int) (imgW * 1.8f) : imgH;
+                    int overlap = (useTiling && imgH > tileHeight) ? (int) (tileHeight * 0.16f) : 0;
+                    int stepY = Math.max(1, tileHeight - overlap);
+                    Set<String> seenInImage = new HashSet<>();
+
+                    for (int startY = 0; startY < imgH; startY += stepY) {
+                        int h = Math.min(tileHeight, imgH - startY);
+                        if (h < 40) break;
+
+                        Bitmap tile = Bitmap.createBitmap(fullBitmap, 0, startY, imgW, h);
+                        if (enhanceImage) {
+                            Bitmap enhanced = enhanceForOcr(tile);
+                            if (enhanced != tile) { tile.recycle(); tile = enhanced; }
+                        }
+
+                        float scaleFactor = (float) tile.getWidth() / (float) imgW;
+                        Text visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(tile, 0)));
+                        totalTilesProcessed++;
+
+                        List<Text.TextBlock> blocks = new ArrayList<>(visionText.getTextBlocks());
+                        blocks.sort(Comparator.comparingInt(b -> b.getBoundingBox() != null ? b.getBoundingBox().top : 0));
+
+                        for (Text.TextBlock block : blocks) {
+                            Rect box = block.getBoundingBox();
+                            if (box == null) continue;
+
+                            int origTop = startY + Math.round(box.top / scaleFactor);
+                            int origBottom = startY + Math.round(box.bottom / scaleFactor);
+                            int origLeft = Math.round(box.left / scaleFactor);
+                            int origRight = Math.round(box.right / scaleFactor);
+                            if (origBottom < topCutoff || origTop > bottomCutoff) continue;
+
+                            String rawText = block.getText().replace("\r", " ").replace("\n", " ").trim();
+                            if (rawText.isEmpty()) continue;
+
+                            String low = rawText.toLowerCase(Locale.US);
+                            if (low.equals("message") || low.equals("type a message") || low.equals("text message") || low.equals("sms")) continue;
+
+                            String dedupKey = low.replaceAll("[^a-z0-9]", "");
+                            if (dedupKey.length() > 3 && seenInImage.contains(dedupKey)) continue;
+
+                            float centerX = (origLeft + origRight) / 2f;
+                            float relCenter = centerX / (float) imgW;
+                            float relLeft = origLeft / (float) imgW;
+                            float relRight = origRight / (float) imgW;
+
+                            if (relCenter > 0.35f && relCenter < 0.65f && relLeft > 0.18f && relRight < 0.82f &&
+                                    DATE_PATTERN.matcher(rawText.trim()).matches()) {
+                                currentDate = rawText.trim();
+                                continue;
+                            }
+
+                            String extractedTime = "";
+                            Matcher tm = TIME_PATTERN.matcher(rawText);
+                            if (tm.find()) {
+                                extractedTime = tm.group(0);
+                                rawText = rawText.replace(extractedTime, "").trim();
+                            }
+                            if (rawText.isEmpty()) continue;
+
+                            String who;
+                            if (relRight > 0.82f && relLeft > 0.22f) { who = myName; senderCount++; }
+                            else if (relLeft < 0.22f && relRight < 0.84f) { who = otherName; receiverCount++; }
+                            else {
+                                who = relCenter >= 0.50f ? myName : otherName;
+                                if (relCenter >= 0.50f) senderCount++; else receiverCount++;
+                            }
+
+                            if (dedupKey.length() > 3) seenInImage.add(dedupKey);
+
+                            ChatMessage msg = new ChatMessage();
+                            msg.screenshotIndex = idx + 1;
+                            msg.absoluteTopY = origTop;
+                            msg.appType = appLabel.startsWith("Auto") ? "Chat Screenshot" : appLabel;
+                            msg.dateLabel = currentDate;
+                            msg.timeLabel = extractedTime;
+                            msg.sender = who;
+                            msg.text = rawText;
+                            allMsgs.add(msg);
+                        }
+
+                        tile.recycle();
+                        if (startY + h >= imgH) break;
+                    }
+                    fullBitmap.recycle();
+                }
+
+                recognizer.close();
+                allMsgs.sort((a, b) -> {
+                    int c = Integer.compare(a.screenshotIndex, b.screenshotIndex);
+                    return c != 0 ? c : Integer.compare(a.absoluteTopY, b.absoluteTopY);
+                });
+
+                final int fSender = senderCount, fReceiver = receiverCount, fTiles = totalTilesProcessed;
+                StringBuilder sb = new StringBuilder();
+                for (ChatMessage m : allMsgs) {
+                    sb.append(String.format(Locale.US, "[#%d] %s %s | %s: %s\n",
+                            m.screenshotIndex, "Unknown Date".equals(m.dateLabel) ? "" : m.dateLabel, m.timeLabel, m.sender, m.text));
+                }
+
+                runOnUiThread(() -> {
+                    parsedMessages.clear();
+                    parsedMessages.addAll(allMsgs);
+                    statusText.setText(String.format(Locale.US,
+                            "Scan Complete!\n• Screenshots: %d (%d OCR tiles)\n• Messages: %d\n• %s (Right): %d | %s (Left): %d",
+                            imageUris.size(), fTiles, allMsgs.size(), myName, fSender, otherName, fReceiver));
+                    previewText.setText(allMsgs.isEmpty() ? "(No chat messages detected.)" : sb.toString());
+                    previewText.setVisibility(View.VISIBLE);
+                    pickImagesBtn.setEnabled(true);
+                    exportBtn.setEnabled(!allMsgs.isEmpty());
+                });
+            } catch (Exception e) {
+                recognizer.close();
+                runOnUiThread(() -> { statusText.setText("OCR Error: " + e.getMessage()); pickImagesBtn.setEnabled(true); });
+            }
+        }).start();
+    }
+
+    private Bitmap loadFullResolutionBitmap(Uri uri) throws Exception {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            if (is != null) BitmapFactory.decodeStream(is, null, bounds);
+        }
+        int sampleSize = 1;
+        while (bounds.outWidth / (sampleSize * 2) >= 1200) sampleSize *= 2;
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sampleSize;
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        try (InputStream is = getContentResolver().openInputStream(uri)) {
+            return is != null ? BitmapFactory.decodeStream(is, null, opts) : null;
+        }
+    }
+
+    private Bitmap enhanceForOcr(Bitmap src) {
+        int targetW = src.getWidth(), targetH = src.getHeight();
+        if (targetW < 1080) {
+            float scale = Math.min(2.0f, 1280f / (float) targetW);
+            targetW = Math.round(targetW * scale);
+            targetH = Math.round(targetH * scale);
+        }
+        Bitmap out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+        ColorMatrix gray = new ColorMatrix();
+        gray.setSaturation(0f);
+        float contrast = 1.35f, translate = (-.5f * contrast + .5f) * 255f;
+        gray.postConcat(new ColorMatrix(new float[]{contrast,0,0,0,translate, 0,contrast,0,0,translate, 0,0,contrast,0,translate, 0,0,0,1,0}));
+        paint.setColorFilter(new ColorMatrixColorFilter(gray));
+        canvas.drawBitmap(src, null, new Rect(0, 0, targetW, targetH), paint);
+        return out;
+    }
+
+    private void exportParsedChat() {
+        int fmt = formatSpinner.getSelectedItemPosition();
+        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        String fileName, mime, content;
+        if (fmt == 0) { fileName = "Screenshot_Chat_" + stamp + ".xls"; mime = "application/vnd.ms-excel"; content = buildExcelXml(); }
+        else if (fmt == 1) { fileName = "Screenshot_Chat_" + stamp + ".csv"; mime = "text/csv"; content = buildCsv(); }
+        else if (fmt == 2) { fileName = "Screenshot_Chat_" + stamp + ".json"; mime = "application/json"; content = buildJson(); }
+        else { fileName = "Screenshot_Chat_" + stamp + ".txt"; mime = "text/plain"; content = buildTxt(); }
+
+        try {
+            lastExportUri = saveToDownloads(fileName, mime, content.getBytes(StandardCharsets.UTF_8));
+            shareBtn.setEnabled(true);
+            statusText.setText("Exported to Downloads/" + fileName + " (" + parsedMessages.size() + " messages).");
+        } catch (Exception e) { statusText.setText("Export failed: " + e.getMessage()); }
+    }
+
+    private String buildCsv() {
+        StringBuilder sb = new StringBuilder("Screenshot_No,Source,Date,Time,Sender,Message\n");
+        for (ChatMessage m : parsedMessages) sb.append(String.format(Locale.US, "%d,\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"\n", m.screenshotIndex, esc(m.appType), esc(m.dateLabel), esc(m.timeLabel), esc(m.sender), esc(m.text)));
+        return sb.toString();
+    }
+
+    private String buildExcelXml() {
+        StringBuilder xml = new StringBuilder("<?xml version=\"1.0\"?>\n<?mso-application progid=\"Excel.Sheet\"?>\n<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">\n<Worksheet ss:Name=\"Screenshot Chat\"><Table>\n");
+        xml.append(xmlRow("Screenshot #", "Source", "Date", "Time", "Sender", "Message"));
+        for (ChatMessage m : parsedMessages) xml.append(xmlRow(String.valueOf(m.screenshotIndex), m.appType, m.dateLabel, m.timeLabel, m.sender, m.text));
+        return xml.append("</Table></Worksheet>\n</Workbook>").toString();
+    }
+
+    private String buildJson() {
+        StringBuilder sb = new StringBuilder("{\n  \"messages\": [\n");
+        for (int i = 0; i < parsedMessages.size(); i++) {
+            ChatMessage m = parsedMessages.get(i);
+            sb.append("    {\"screenshot\":").append(m.screenshotIndex).append(",\"source\":\"").append(esc(m.appType)).append("\",\"date\":\"").append(esc(m.dateLabel)).append("\",\"time\":\"").append(esc(m.timeLabel)).append("\",\"sender\":\"").append(esc(m.sender)).append("\",\"text\":\"").append(esc(m.text)).append("\"}").append(i < parsedMessages.size() - 1 ? ",\n" : "\n");
+        }
+        return sb.append("  ]\n}").toString();
+    }
+
+    private String buildTxt() {
+        StringBuilder sb = new StringBuilder("=== PARSED SCREENSHOT CHAT TRANSCRIPT ===\n\n");
+        for (ChatMessage m : parsedMessages) sb.append(String.format(Locale.US, "[Img %d] %s %s | %s: %s\n", m.screenshotIndex, m.dateLabel, m.timeLabel, m.sender, m.text));
+        return sb.toString();
+    }
+
+    private Uri saveToDownloads(String fileName, String mimeType, byte[] data) throws Exception {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver r = getContentResolver();
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+            v.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            Uri uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (uri != null) try (OutputStream out = r.openOutputStream(uri)) { if (out != null) out.write(data); }
+            return uri;
+        } else {
+            File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (!dir.exists()) dir.mkdirs();
+            File f = new File(dir, fileName);
+            try (FileOutputStream out = new FileOutputStream(f)) { out.write(data); }
+            return Uri.fromFile(f);
+        }
+    }
+
+    private String xmlRow(String... cells) {
+        StringBuilder row = new StringBuilder("<Row>");
+        for (String c : cells) row.append("<Cell><Data ss:Type=\"String\">").append(c == null ? "" : c.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")).append("</Data></Cell>");
+        return row.append("</Row>\n").toString();
+    }
+
+    private String esc(String s) { return s == null ? "" : s.replace("\"", "'").replace("\n", " ").trim(); }
+
+    private LinearLayout createCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(30, 26, 30, 26);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.WHITE); bg.setCornerRadius(18f); bg.setStroke(2, Color.parseColor("#E2E8F0"));
+        card.setBackground(bg);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        p.setMargins(0, 0, 0, 22);
+        card.setLayoutParams(p);
+        return card;
+    }
+
+    private TextView makeHeader(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text); tv.setTextSize(15f); tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(Color.parseColor("#2B6CB0")); tv.setPadding(0, 0, 0, 10);
+        return tv;
+    }
+
+    private TextView makeLabel(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text); tv.setTextSize(13f); tv.setTextColor(Color.parseColor("#4A5568"));
+        tv.setPadding(0, 10, 0, 4);
+        return tv;
+    }
+}
