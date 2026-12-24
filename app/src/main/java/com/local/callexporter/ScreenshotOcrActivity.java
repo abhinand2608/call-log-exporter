@@ -47,6 +47,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashSet;
@@ -58,7 +59,8 @@ import java.util.regex.Pattern;
 
 public class ScreenshotOcrActivity extends AppCompatActivity {
 
-    private static final Pattern TIME_PATTERN = Pattern.compile("\\b(1[0-2]|0?[1-9]):[0-5][0-9]\\s*(?:AM|PM|am|pm)|\\b([01]?[0-9]|2[0-3]):[0-5][0-9]\\b");
+    private static final Pattern TIME_PATTERN = Pattern.compile("\\b(1[0-2]|0?[1-9]):[0-5][0-9](?::[0-5][0-9])?\\s*(?:AM|PM|am|pm)|\\b([01]?[0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?\\b");
+    private static final Pattern MEDIA_PATTERN = Pattern.compile("\\b([\\w\\-.]+\\.(?:jpg|jpeg|png|gif|webp|mp4|mkv|pdf|mp3|ogg|opus|wav|doc|docx|zip))\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern DATE_PATTERN = Pattern.compile(
             "^(today|yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|" +
             "\\d{1,2}[/-]\\d{1,2}[/-]\\d{2,4}|" +
@@ -69,7 +71,7 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
 
     private static class ChatMessage {
         int screenshotIndex, absoluteTopY;
-        String appType, dateLabel, timeLabel, sender, text;
+        String appType, dateLabel, timeLabel, sender, text, media;
     }
 
     private Spinner appTypeSpinner, formatSpinner;
@@ -123,7 +125,7 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         title.setTextColor(Color.parseColor("#1A202C"));
 
         TextView sub = new TextView(this);
-        sub.setText("Supports Long Scrolling Screenshots & Low-Quality Images • 100% Offline");
+        sub.setText("Exports exact dd/mm/yyyy, h:mm am/pm - Sender: Message & CSV schema");
         sub.setTextSize(12.5f);
         sub.setTextColor(Color.parseColor("#4A5568"));
         sub.setPadding(0, 4, 0, 20);
@@ -141,31 +143,31 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
 
         card1.addView(makeLabel("Other Person's Name (Left Bubbles / Receiver):"));
         otherNameInput = new EditText(this);
-        otherNameInput.setHint("e.g. Rahul (defaults to Receiver)");
+        otherNameInput.setHint("e.g. Friend");
         card1.addView(otherNameInput);
 
         card1.addView(makeLabel("Your Name (Right Bubbles / Sender):"));
         myNameInput = new EditText(this);
-        myNameInput.setText("Me");
+        myNameInput.setText("Abhinand");
         card1.addView(myNameInput);
         root.addView(card1);
 
         LinearLayout card2 = createCard();
         card2.addView(makeHeader("2. Advanced OCR Engine Options"));
         longScreenshotTileCheck = new CheckBox(this);
-        longScreenshotTileCheck.setText("Enable Long-Screenshot Tiling (best for tall scrolling images)");
+        longScreenshotTileCheck.setText("Enable Long-Screenshot Tiling");
         longScreenshotTileCheck.setChecked(true);
         card2.addView(longScreenshotTileCheck);
 
         enhanceLowQualityCheck = new CheckBox(this);
-        enhanceLowQualityCheck.setText("Enhance Low-Quality Images (upscale + contrast boost + grayscale)");
+        enhanceLowQualityCheck.setText("Enhance Low-Quality Images (upscale + contrast + grayscale)");
         enhanceLowQualityCheck.setChecked(true);
         card2.addView(enhanceLowQualityCheck);
 
         card2.addView(makeLabel("Export Format:"));
         formatSpinner = new Spinner(this);
         formatSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
-                new String[]{"Excel Workbook (.xls)", "CSV Spreadsheet (.csv)", "JSON Structured Data (.json)", "Readable Chat Transcript (.txt)"}));
+                new String[]{"Readable Chat Transcript (.txt)", "CSV Spreadsheet (.csv)", "Excel Workbook (.xls)", "JSON Structured Data (.json)"}));
         card2.addView(formatSpinner);
         root.addView(card2);
 
@@ -197,9 +199,9 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         root.addView(shareBtn);
 
         LinearLayout card3 = createCard();
-        card3.addView(makeHeader("3. OCR Status & Parsed Conversation Preview"));
+        card3.addView(makeHeader("3. OCR Status & Preview"));
         statusText = new TextView(this);
-        statusText.setText("Tap 'Select Screenshots' to scan one or more SMS/Telegram screenshots offline.");
+        statusText.setText("Tap 'Select Screenshots' to scan offline.");
         statusText.setTextSize(13.5f);
         card3.addView(statusText);
 
@@ -240,8 +242,8 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         statusText.setText("Scanning " + imageUris.size() + " screenshot(s) offline with ML Kit...");
 
         final String appLabel = appTypeSpinner.getSelectedItem().toString();
-        final String otherName = otherNameInput.getText().toString().trim().isEmpty() ? "Receiver" : otherNameInput.getText().toString().trim();
-        final String myName = myNameInput.getText().toString().trim().isEmpty() ? "Me" : myNameInput.getText().toString().trim();
+        final String otherName = otherNameInput.getText().toString().trim().isEmpty() ? "Friend" : otherNameInput.getText().toString().trim();
+        final String myName = myNameInput.getText().toString().trim().isEmpty() ? "Abhinand" : myNameInput.getText().toString().trim();
         final boolean useTiling = longScreenshotTileCheck.isChecked();
         final boolean enhanceImage = enhanceLowQualityCheck.isChecked();
 
@@ -291,7 +293,7 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
                             int origRight = Math.round(box.right / scaleFactor);
                             if (origBottom < topCutoff || origTop > bottomCutoff) continue;
 
-                            String rawText = block.getText().replace("\r", " ").replace("\n", " ").trim();
+                            String rawText = block.getText().replace("\r", "").trim();
                             if (rawText.isEmpty()) continue;
 
                             String low = rawText.toLowerCase(Locale.US);
@@ -306,8 +308,8 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
                             float relRight = origRight / (float) imgW;
 
                             if (relCenter > 0.35f && relCenter < 0.65f && relLeft > 0.18f && relRight < 0.82f &&
-                                    DATE_PATTERN.matcher(rawText.trim()).matches()) {
-                                currentDate = rawText.trim();
+                                    DATE_PATTERN.matcher(rawText.replace("\n", " ").trim()).matches()) {
+                                currentDate = rawText.replace("\n", " ").trim();
                                 continue;
                             }
 
@@ -317,7 +319,14 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
                                 extractedTime = tm.group(0);
                                 rawText = rawText.replace(extractedTime, "").trim();
                             }
-                            if (rawText.isEmpty()) continue;
+
+                            String extractedMedia = "";
+                            Matcher mm = MEDIA_PATTERN.matcher(rawText);
+                            if (mm.find()) {
+                                extractedMedia = mm.group(1);
+                            }
+
+                            if (rawText.isEmpty() && extractedMedia.isEmpty()) continue;
 
                             String who;
                             if (relRight > 0.82f && relLeft > 0.22f) { who = myName; senderCount++; }
@@ -337,6 +346,7 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
                             msg.timeLabel = extractedTime;
                             msg.sender = who;
                             msg.text = rawText;
+                            msg.media = extractedMedia;
                             allMsgs.add(msg);
                         }
 
@@ -353,19 +363,13 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
                 });
 
                 final int fSender = senderCount, fReceiver = receiverCount, fTiles = totalTilesProcessed;
-                StringBuilder sb = new StringBuilder();
-                for (ChatMessage m : allMsgs) {
-                    sb.append(String.format(Locale.US, "[#%d] %s %s | %s: %s\n",
-                            m.screenshotIndex, "Unknown Date".equals(m.dateLabel) ? "" : m.dateLabel, m.timeLabel, m.sender, m.text));
-                }
-
                 runOnUiThread(() -> {
                     parsedMessages.clear();
                     parsedMessages.addAll(allMsgs);
                     statusText.setText(String.format(Locale.US,
-                            "Scan Complete!\n• Screenshots: %d (%d OCR tiles)\n• Messages: %d\n• %s (Right): %d | %s (Left): %d",
+                            "Scan Complete!\n• Screenshots: %d (%d OCR tiles)\n• Messages: %d\n• %s: %d | %s: %d",
                             imageUris.size(), fTiles, allMsgs.size(), myName, fSender, otherName, fReceiver));
-                    previewText.setText(allMsgs.isEmpty() ? "(No chat messages detected.)" : sb.toString());
+                    previewText.setText(allMsgs.isEmpty() ? "(No chat messages detected.)" : buildTxt());
                     previewText.setVisibility(View.VISIBLE);
                     pickImagesBtn.setEnabled(true);
                     exportBtn.setEnabled(!allMsgs.isEmpty());
@@ -416,10 +420,10 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         int fmt = formatSpinner.getSelectedItemPosition();
         String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
         String fileName, mime, content;
-        if (fmt == 0) { fileName = "Screenshot_Chat_" + stamp + ".xls"; mime = "application/vnd.ms-excel"; content = buildExcelXml(); }
+        if (fmt == 0) { fileName = "Screenshot_Chat_" + stamp + ".txt"; mime = "text/plain"; content = buildTxt(); }
         else if (fmt == 1) { fileName = "Screenshot_Chat_" + stamp + ".csv"; mime = "text/csv"; content = buildCsv(); }
-        else if (fmt == 2) { fileName = "Screenshot_Chat_" + stamp + ".json"; mime = "application/json"; content = buildJson(); }
-        else { fileName = "Screenshot_Chat_" + stamp + ".txt"; mime = "text/plain"; content = buildTxt(); }
+        else if (fmt == 2) { fileName = "Screenshot_Chat_" + stamp + ".xls"; mime = "application/vnd.ms-excel"; content = buildExcelXml(); }
+        else { fileName = "Screenshot_Chat_" + stamp + ".json"; mime = "application/json"; content = buildJson(); }
 
         try {
             lastExportUri = saveToDownloads(fileName, mime, content.getBytes(StandardCharsets.UTF_8));
@@ -429,15 +433,24 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
     }
 
     private String buildCsv() {
-        StringBuilder sb = new StringBuilder("Screenshot_No,Source,Date,Time,Sender,Message\n");
-        for (ChatMessage m : parsedMessages) sb.append(String.format(Locale.US, "%d,\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"\n", m.screenshotIndex, esc(m.appType), esc(m.dateLabel), esc(m.timeLabel), esc(m.sender), esc(m.text)));
+        StringBuilder sb = new StringBuilder("date,time,sender,message,media\n");
+        for (ChatMessage m : parsedMessages) {
+            sb.append(String.format(Locale.US, "\"%s\",\"%s\",\"%s\",\"%s\",\"%s\"\n",
+                    csvEsc(formatDateDdMmYyyy(m.dateLabel)),
+                    csvEsc(formatTimeAmPm(m.timeLabel)),
+                    csvEsc(m.sender),
+                    csvEsc(m.text),
+                    csvEsc(m.media == null ? "" : m.media)));
+        }
         return sb.toString();
     }
 
     private String buildExcelXml() {
         StringBuilder xml = new StringBuilder("<?xml version=\"1.0\"?>\n<?mso-application progid=\"Excel.Sheet\"?>\n<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">\n<Worksheet ss:Name=\"Screenshot Chat\"><Table>\n");
-        xml.append(xmlRow("Screenshot #", "Source", "Date", "Time", "Sender", "Message"));
-        for (ChatMessage m : parsedMessages) xml.append(xmlRow(String.valueOf(m.screenshotIndex), m.appType, m.dateLabel, m.timeLabel, m.sender, m.text));
+        xml.append(xmlRow("date", "time", "sender", "message", "media"));
+        for (ChatMessage m : parsedMessages) {
+            xml.append(xmlRow(formatDateDdMmYyyy(m.dateLabel), formatTimeAmPm(m.timeLabel), m.sender, m.text, m.media == null ? "" : m.media));
+        }
         return xml.append("</Table></Worksheet>\n</Workbook>").toString();
     }
 
@@ -445,15 +458,72 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         StringBuilder sb = new StringBuilder("{\n  \"messages\": [\n");
         for (int i = 0; i < parsedMessages.size(); i++) {
             ChatMessage m = parsedMessages.get(i);
-            sb.append("    {\"screenshot\":").append(m.screenshotIndex).append(",\"source\":\"").append(esc(m.appType)).append("\",\"date\":\"").append(esc(m.dateLabel)).append("\",\"time\":\"").append(esc(m.timeLabel)).append("\",\"sender\":\"").append(esc(m.sender)).append("\",\"text\":\"").append(esc(m.text)).append("\"}").append(i < parsedMessages.size() - 1 ? ",\n" : "\n");
+            sb.append("    {\"date\":\"").append(esc(formatDateDdMmYyyy(m.dateLabel)))
+              .append("\",\"time\":\"").append(esc(formatTimeAmPm(m.timeLabel)))
+              .append("\",\"sender\":\"").append(esc(m.sender))
+              .append("\",\"message\":\"").append(esc(m.text))
+              .append("\",\"media\":\"").append(esc(m.media == null ? "" : m.media))
+              .append("\"}").append(i < parsedMessages.size() - 1 ? ",\n" : "\n");
         }
         return sb.append("  ]\n}").toString();
     }
 
     private String buildTxt() {
-        StringBuilder sb = new StringBuilder("=== PARSED SCREENSHOT CHAT TRANSCRIPT ===\n\n");
-        for (ChatMessage m : parsedMessages) sb.append(String.format(Locale.US, "[Img %d] %s %s | %s: %s\n", m.screenshotIndex, m.dateLabel, m.timeLabel, m.sender, m.text));
+        StringBuilder sb = new StringBuilder();
+        for (ChatMessage m : parsedMessages) {
+            String d = formatDateDdMmYyyy(m.dateLabel);
+            String t = formatTimeAmPm(m.timeLabel);
+            String sender = m.sender == null ? "" : m.sender.trim();
+            String media = m.media == null ? "" : m.media.trim();
+            String msg = m.text == null ? "" : m.text.trim();
+
+            if (!media.isEmpty()) {
+                sb.append(String.format(Locale.US, "%s, %s - %s: %s (file attached)\n", d, t, sender, media));
+                if (!msg.isEmpty() && !msg.equals(media)) sb.append(msg).append("\n");
+            } else if (!msg.isEmpty()) {
+                sb.append(String.format(Locale.US, "%s, %s - %s: %s\n", d, t, sender, msg));
+            } else {
+                sb.append(String.format(Locale.US, "%s, %s - %s: <Media omitted>\n", d, t, sender));
+            }
+        }
         return sb.toString();
+    }
+
+    private String formatDateDdMmYyyy(String raw) {
+        if (raw == null || raw.trim().isEmpty() || raw.equalsIgnoreCase("Unknown Date")) {
+            return new SimpleDateFormat("dd/MM/yyyy", Locale.US).format(new Date());
+        }
+        String s = raw.trim();
+        if (s.equalsIgnoreCase("today")) return new SimpleDateFormat("dd/MM/yyyy", Locale.US).format(new Date());
+        if (s.equalsIgnoreCase("yesterday")) {
+            Calendar cal = Calendar.getInstance();
+            cal.add(Calendar.DAY_OF_YEAR, -1);
+            return new SimpleDateFormat("dd/MM/yyyy", Locale.US).format(cal.getTime());
+        }
+        String[] patterns = {"dd/MM/yyyy", "d/M/yyyy", "dd-MM-yyyy", "d-M-yyyy", "yyyy-MM-dd", "d MMM yyyy", "MMM d, yyyy", "d MMMM yyyy", "MMMM d, yyyy"};
+        for (String p : patterns) {
+            try {
+                Date parsed = new SimpleDateFormat(p, Locale.US).parse(s);
+                if (parsed != null) return new SimpleDateFormat("dd/MM/yyyy", Locale.US).format(parsed);
+            } catch (Exception ignored) {}
+        }
+        return s;
+    }
+
+    private String formatTimeAmPm(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "12:00 am";
+        String s = raw.trim().toLowerCase(Locale.US).replaceAll("\\s+", " ");
+        String[] patterns = {"h:mm:ss a", "h:mm a", "HH:mm:ss", "HH:mm"};
+        for (String p : patterns) {
+            try {
+                Date parsed = new SimpleDateFormat(p, Locale.US).parse(s);
+                if (parsed != null) {
+                    String outFmt = s.contains(":") && s.split(":").length == 3 ? "h:mm:ss a" : "h:mm a";
+                    return new SimpleDateFormat(outFmt, Locale.US).format(parsed).toLowerCase(Locale.US);
+                }
+            } catch (Exception ignored) {}
+        }
+        return s;
     }
 
     private Uri saveToDownloads(String fileName, String mimeType, byte[] data) throws Exception {
@@ -482,6 +552,7 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
     }
 
     private String esc(String s) { return s == null ? "" : s.replace("\"", "'").replace("\n", " ").trim(); }
+    private String csvEsc(String s) { return s == null ? "" : s.replace("\"", "\"\""); }
 
     private LinearLayout createCard() {
         LinearLayout card = new LinearLayout(this);
