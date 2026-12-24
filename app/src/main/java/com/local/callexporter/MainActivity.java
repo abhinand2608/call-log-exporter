@@ -173,9 +173,9 @@ public class MainActivity extends AppCompatActivity {
         Button ocrReaderBtn = new Button(this);
         ocrReaderBtn.setText("Open Screenshot OCR Reader (SMS / Telegram)");
         ocrReaderBtn.setAllCaps(false);
-        ocrReaderBtn.setBackgroundColor(Color.parseColor("#553C9A"));
-        ocrReaderBtn.setTextColor(Color.WHITE);
-        root.addView(ocrReaderBtn);
+        ocrReaderBtn.setBackgroundColor(android.graphics.Color.parseColor("#553C9A"));
+        ocrReaderBtn.setTextColor(android.graphics.Color.WHITE);
+        layout.addView(ocrReaderBtn);
         ocrReaderBtn.setOnClickListener(v -> startActivity(new Intent(this, ScreenshotOcrActivity.class)));
 
         Button settingsBtn = new Button(this);
