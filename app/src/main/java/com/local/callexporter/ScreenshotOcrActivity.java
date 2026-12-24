@@ -71,6 +71,7 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
 
     private static class ChatMessage {
         int screenshotIndex, absoluteTopY;
+        long sortTimestampMs;
         String appType, dateLabel, timeLabel, sender, text, media;
     }
 
@@ -344,6 +345,7 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
                             msg.appType = appLabel.startsWith("Auto") ? "Chat Screenshot" : appLabel;
                             msg.dateLabel = currentDate;
                             msg.timeLabel = extractedTime;
+                            msg.sortTimestampMs = parseDateTimeToMillis(currentDate, extractedTime);
                             msg.sender = who;
                             msg.text = rawText;
                             msg.media = extractedMedia;
@@ -358,8 +360,10 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
 
                 recognizer.close();
                 allMsgs.sort((a, b) -> {
-                    int c = Integer.compare(a.screenshotIndex, b.screenshotIndex);
-                    return c != 0 ? c : Integer.compare(a.absoluteTopY, b.absoluteTopY);
+                    int tCmp = Long.compare(a.sortTimestampMs, b.sortTimestampMs);
+                    if (tCmp != 0) return tCmp;
+                    int sCmp = Integer.compare(a.screenshotIndex, b.screenshotIndex);
+                    return sCmp != 0 ? sCmp : Integer.compare(a.absoluteTopY, b.absoluteTopY);
                 });
 
                 final int fSender = senderCount, fReceiver = receiverCount, fTiles = totalTilesProcessed;
