@@ -73,7 +73,7 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
     }
 
     private Spinner appTypeSpinner, formatSpinner;
-    private EditText otherNameInput, myNameInput, startDateInput;
+    private EditText otherNameInput, myNameInput;
     private CheckBox enhanceLowQualityCheck, longScreenshotTileCheck;
     private Button pickImagesBtn, exportBtn, shareBtn;
     private TextView statusText, previewText;
@@ -148,10 +148,6 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         myNameInput = new EditText(this);
         myNameInput.setText("Abhinand");
         card1.addView(myNameInput);
-        card1.addView(makeLabel("Date of the first screenshot's top messages (only if no date is visible there):"));
-        startDateInput = new EditText(this);
-        startDateInput.setHint("dd/mm/yyyy");
-        card1.addView(startDateInput);
         root.addView(card1);
 
         LinearLayout card2 = createCard();
@@ -249,16 +245,13 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         final boolean useTiling = longScreenshotTileCheck.isChecked();
         final boolean enhanceImage = enhanceLowQualityCheck.isChecked();
 
-        final String typed = startDateInput.getText().toString().trim();
-        final String startDate = typed.isEmpty() ? null : ChatDates.parse(typed, System.currentTimeMillis());
-
         new Thread(() -> {
             TextRecognizer recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
             List<ChatMessage> allMsgs = new ArrayList<>();
             int senderCount = 0, receiverCount = 0, totalTilesProcessed = 0;
 
-            // Carried from one screenshot to the next, so pick them oldest first.
-            String currentDate = startDate == null ? "" : startDate;
+            // Only a suggestion in the question; screenshots can be years apart.
+            String lastDate = "";
 
             try {
                 for (int idx = 0; idx < imageUris.size(); idx++) {
@@ -267,6 +260,7 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
 
                     int imgW = fullBitmap.getWidth(), imgH = fullBitmap.getHeight();
                     long takenAt = takenAt(imageUris.get(idx));
+                    String currentDate = "";
                     int topCutoff = (int) (imgH * 0.03f), bottomCutoff = (int) (imgH * 0.96f);
 
                     int tileHeight = (useTiling && imgH > imgW * 2.2f) ? (int) (imgW * 1.8f) : imgH;
@@ -376,6 +370,18 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
                         tile.recycle();
                         if (startY + h >= imgH) break;
                     }
+                    int undated = 0;
+                    for (ChatMessage x : here) if (x.dateLabel.isEmpty()) undated++;
+                    if (undated > 0) {
+                        String picked = askDate(imageUris.get(idx), idx + 1, undated, here, lastDate, takenAt);
+                        if (picked == null) {
+                            here.removeIf(x -> x.dateLabel.isEmpty());
+                        } else {
+                            for (ChatMessage x : here) if (x.dateLabel.isEmpty()) x.dateLabel = picked;
+                            if (currentDate.isEmpty()) currentDate = picked;
+                        }
+                    }
+                    if (!currentDate.isEmpty()) lastDate = currentDate;
                     // Sorted once every late stamp has been attached.
                     for (ChatMessage x : here) x.sortTimestampMs = parseDateTimeToMillis(x.dateLabel, x.timeLabel);
                     allMsgs.addAll(here);
@@ -444,6 +450,46 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         return out;
     }
 
+    /** Waits for the date of messages that show none. Null means leave them out. */
+    private String askDate(Uri uri, int number, int count, List<ChatMessage> here, String suggestion, long takenAt) throws InterruptedException {
+        final String[] answer = {null};
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        final StringBuilder first = new StringBuilder();
+        for (ChatMessage x : here) {
+            if (x.dateLabel.isEmpty()) { first.append(x.timeLabel).append("  ").append(x.text); break; }
+        }
+        runOnUiThread(() -> {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            android.widget.ImageView picture = new android.widget.ImageView(this);
+            picture.setImageURI(uri);
+            box.addView(picture, new LinearLayout.LayoutParams(-1, getResources().getDisplayMetrics().heightPixels / 3));
+            EditText input = new EditText(this);
+            input.setHint("dd/mm/yyyy");
+            input.setText(suggestion);
+            box.addView(input);
+            android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                    .setTitle("Screenshot " + number + ": date of " + count + " message(s)")
+                    .setMessage("First one: " + first)
+                    .setView(box)
+                    .setCancelable(false)
+                    .setPositiveButton("Use date", null)
+                    .setNegativeButton("Leave them out", (d, w) -> done.countDown())
+                    .create();
+            dialog.show();
+            // Stays open until the date can be read.
+            dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                String date = ChatDates.parse(input.getText().toString(), takenAt);
+                if (date == null) { input.setError("Type it as dd/mm/yyyy"); return; }
+                answer[0] = date;
+                dialog.dismiss();
+                done.countDown();
+            });
+        });
+        done.await();
+        return answer[0];
+    }
+
     private long takenAt(Uri uri) {
         try (android.database.Cursor c = getContentResolver().query(uri, new String[]{"last_modified"}, null, null, null)) {
             if (c != null && c.moveToFirst() && c.getLong(0) > 0) return c.getLong(0);
@@ -452,12 +498,6 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
     }
 
     private void exportParsedChat() {
-        for (ChatMessage m : parsedMessages) {
-            if (m.dateLabel.isEmpty()) {
-                statusText.setText("Some messages have no date. Type the first date above and select the screenshots again.");
-                return;
-            }
-        }
         int fmt = formatSpinner.getSelectedItemPosition();
         String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
         String fileName, mime, content;
