@@ -47,13 +47,10 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Calendar;
 import java.util.Comparator;
 import java.util.Date;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -76,7 +73,7 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
     }
 
     private Spinner appTypeSpinner, formatSpinner;
-    private EditText otherNameInput, myNameInput;
+    private EditText otherNameInput, myNameInput, startDateInput;
     private CheckBox enhanceLowQualityCheck, longScreenshotTileCheck;
     private Button pickImagesBtn, exportBtn, shareBtn;
     private TextView statusText, previewText;
@@ -151,6 +148,10 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         myNameInput = new EditText(this);
         myNameInput.setText("Abhinand");
         card1.addView(myNameInput);
+        card1.addView(makeLabel("Date of the first screenshot's top messages (only if no date is visible there):"));
+        startDateInput = new EditText(this);
+        startDateInput.setHint("dd/mm/yyyy");
+        card1.addView(startDateInput);
         root.addView(card1);
 
         LinearLayout card2 = createCard();
@@ -248,10 +249,16 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         final boolean useTiling = longScreenshotTileCheck.isChecked();
         final boolean enhanceImage = enhanceLowQualityCheck.isChecked();
 
+        final String typed = startDateInput.getText().toString().trim();
+        final String startDate = typed.isEmpty() ? null : ChatDates.parse(typed, System.currentTimeMillis());
+
         new Thread(() -> {
             TextRecognizer recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
             List<ChatMessage> allMsgs = new ArrayList<>();
             int senderCount = 0, receiverCount = 0, totalTilesProcessed = 0;
+
+            // Carried from one screenshot to the next, so pick them oldest first.
+            String currentDate = startDate == null ? "" : startDate;
 
             try {
                 for (int idx = 0; idx < imageUris.size(); idx++) {
@@ -259,13 +266,13 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
                     if (fullBitmap == null) continue;
 
                     int imgW = fullBitmap.getWidth(), imgH = fullBitmap.getHeight();
-                    String currentDate = "Unknown Date";
+                    long takenAt = takenAt(imageUris.get(idx));
                     int topCutoff = (int) (imgH * 0.03f), bottomCutoff = (int) (imgH * 0.96f);
 
                     int tileHeight = (useTiling && imgH > imgW * 2.2f) ? (int) (imgW * 1.8f) : imgH;
                     int overlap = (useTiling && imgH > tileHeight) ? (int) (tileHeight * 0.16f) : 0;
                     int stepY = Math.max(1, tileHeight - overlap);
-                    Set<String> seenInImage = new HashSet<>();
+                    List<ChatMessage> here = new ArrayList<>();
 
                     for (int startY = 0; startY < imgH; startY += stepY) {
                         int h = Math.min(tileHeight, imgH - startY);
@@ -300,25 +307,28 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
                             String low = rawText.toLowerCase(Locale.US);
                             if (low.equals("message") || low.equals("type a message") || low.equals("text message") || low.equals("sms")) continue;
 
-                            String dedupKey = low.replaceAll("[^a-z0-9]", "");
-                            if (dedupKey.length() > 3 && seenInImage.contains(dedupKey)) continue;
-
                             float centerX = (origLeft + origRight) / 2f;
                             float relCenter = centerX / (float) imgW;
                             float relLeft = origLeft / (float) imgW;
                             float relRight = origRight / (float) imgW;
 
-                            if (relCenter > 0.35f && relCenter < 0.65f && relLeft > 0.18f && relRight < 0.82f &&
-                                    DATE_PATTERN.matcher(rawText.replace("\n", " ").trim()).matches()) {
-                                currentDate = rawText.replace("\n", " ").trim();
-                                continue;
-                            }
+                            boolean centred = relCenter > 0.35f && relCenter < 0.65f && relLeft > 0.15f && relRight < 0.85f;
 
                             String extractedTime = "";
                             Matcher tm = TIME_PATTERN.matcher(rawText);
-                            if (tm.find()) {
-                                extractedTime = tm.group(0);
-                                rawText = rawText.replace(extractedTime, "").trim();
+                            // Only the last time is the bubble stamp; earlier ones are part of the message.
+                            int from = -1, to = -1;
+                            while (tm.find()) { from = tm.start(); to = tm.end(); }
+                            if (from >= 0) {
+                                extractedTime = rawText.substring(from, to);
+                                rawText = (rawText.substring(0, from) + rawText.substring(to)).trim();
+                            }
+
+                            String asDate = ChatDates.parse(rawText.replaceAll("[\\s,\u2022\u00b7]+$", ""), takenAt);
+                            if (asDate != null) {
+                                currentDate = asDate;
+                                if (centred || extractedTime.isEmpty()) continue;
+                                rawText = "(blank message)";
                             }
 
                             String extractedMedia = "";
@@ -327,7 +337,21 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
                                 extractedMedia = mm.group(1);
                             }
 
-                            if (rawText.isEmpty() && extractedMedia.isEmpty()) continue;
+                            if (rawText.isEmpty() && extractedMedia.isEmpty()) {
+                                if (centred || extractedTime.isEmpty()) continue;
+                                // A stamp on its own: it belongs to the bubble just above, else the bubble is blank.
+                                ChatMessage up = here.isEmpty() ? null : here.get(here.size() - 1);
+                                if (up != null && origTop - up.absoluteTopY < imgW / 4) {
+                                    if (up.timeLabel.isEmpty()) up.timeLabel = extractedTime;
+                                    continue;
+                                }
+                                rawText = "(blank message)";
+                            }
+
+                            // The overlap between tiles shows the same bubble twice.
+                            boolean twice = false;
+                            for (ChatMessage x : here) if (x.text.equals(rawText) && Math.abs(x.absoluteTopY - origTop) < 40) twice = true;
+                            if (twice) continue;
 
                             String who;
                             if (relRight > 0.82f && relLeft > 0.22f) { who = myName; senderCount++; }
@@ -337,24 +361,24 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
                                 if (relCenter >= 0.50f) senderCount++; else receiverCount++;
                             }
 
-                            if (dedupKey.length() > 3) seenInImage.add(dedupKey);
-
                             ChatMessage msg = new ChatMessage();
                             msg.screenshotIndex = idx + 1;
                             msg.absoluteTopY = origTop;
                             msg.appType = appLabel.startsWith("Auto") ? "Chat Screenshot" : appLabel;
                             msg.dateLabel = currentDate;
                             msg.timeLabel = extractedTime;
-                            msg.sortTimestampMs = parseDateTimeToMillis(currentDate, extractedTime);
                             msg.sender = who;
                             msg.text = rawText;
                             msg.media = extractedMedia;
-                            allMsgs.add(msg);
+                            here.add(msg);
                         }
 
                         tile.recycle();
                         if (startY + h >= imgH) break;
                     }
+                    // Sorted once every late stamp has been attached.
+                    for (ChatMessage x : here) x.sortTimestampMs = parseDateTimeToMillis(x.dateLabel, x.timeLabel);
+                    allMsgs.addAll(here);
                     fullBitmap.recycle();
                 }
 
@@ -420,7 +444,20 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
         return out;
     }
 
+    private long takenAt(Uri uri) {
+        try (android.database.Cursor c = getContentResolver().query(uri, new String[]{"last_modified"}, null, null, null)) {
+            if (c != null && c.moveToFirst() && c.getLong(0) > 0) return c.getLong(0);
+        } catch (Exception ignored) {}
+        return System.currentTimeMillis();
+    }
+
     private void exportParsedChat() {
+        for (ChatMessage m : parsedMessages) {
+            if (m.dateLabel.isEmpty()) {
+                statusText.setText("Some messages have no date. Type the first date above and select the screenshots again.");
+                return;
+            }
+        }
         int fmt = formatSpinner.getSelectedItemPosition();
         String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
         String fileName, mime, content;
@@ -487,31 +524,14 @@ public class ScreenshotOcrActivity extends AppCompatActivity {
             } else if (!msg.isEmpty()) {
                 sb.append(String.format(Locale.US, "%s, %s - %s: %s\n", d, t, sender, msg));
             } else {
-                sb.append(String.format(Locale.US, "%s, %s - %s: <Media omitted>\n", d, t, sender));
+                sb.append(String.format(Locale.US, "%s, %s - %s: (blank message)\n", d, t, sender));
             }
         }
         return sb.toString();
     }
 
     private String formatDateDdMmYyyy(String raw) {
-        if (raw == null || raw.trim().isEmpty() || raw.equalsIgnoreCase("Unknown Date")) {
-            return new SimpleDateFormat("dd/MM/yyyy", Locale.US).format(new Date());
-        }
-        String s = raw.trim();
-        if (s.equalsIgnoreCase("today")) return new SimpleDateFormat("dd/MM/yyyy", Locale.US).format(new Date());
-        if (s.equalsIgnoreCase("yesterday")) {
-            Calendar cal = Calendar.getInstance();
-            cal.add(Calendar.DAY_OF_YEAR, -1);
-            return new SimpleDateFormat("dd/MM/yyyy", Locale.US).format(cal.getTime());
-        }
-        String[] patterns = {"dd/MM/yyyy", "d/M/yyyy", "dd-MM-yyyy", "d-M-yyyy", "yyyy-MM-dd", "d MMM yyyy", "MMM d, yyyy", "d MMMM yyyy", "MMMM d, yyyy"};
-        for (String p : patterns) {
-            try {
-                Date parsed = new SimpleDateFormat(p, Locale.US).parse(s);
-                if (parsed != null) return new SimpleDateFormat("dd/MM/yyyy", Locale.US).format(parsed);
-            } catch (Exception ignored) {}
-        }
-        return s;
+        return raw.isEmpty() ? "??/??/????" : raw;
     }
 
     private String formatTimeAmPm(String raw) {
